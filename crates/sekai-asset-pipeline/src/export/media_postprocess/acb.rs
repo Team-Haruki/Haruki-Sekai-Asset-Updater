@@ -20,6 +20,7 @@ use super::model::{
     SharedAcbTrack,
 };
 use super::timing::{add_elapsed_phase_ms, merge_raw_phase_ms};
+use super::track_claims::{AcbTrackClaims, OrderedAcbTrackClaims};
 
 pub(super) fn handle_acb_files_owned(
     options: &OwnedAcbPostProcessOptions,
@@ -113,7 +114,9 @@ pub(super) fn handle_acb_files_batched(
     );
     let mut hca_tracks = Vec::new();
     let mut source_files = Vec::new();
-    for output in extracted {
+    let mut track_claims = AcbTrackClaims::default();
+    for mut output in extracted {
+        track_claims.claim_tracks(&output.output_dir, &mut output.hca_tracks);
         merged.generated_files.extend(output.generated_files);
         merge_raw_phase_ms(&mut merged.phase_ms, &output.phase_ms);
         let track_output_dir = output.output_dir.clone();
@@ -172,7 +175,9 @@ pub(super) fn handle_acb_files_streaming(
     let hca_handles =
         spawn_hca_stream_workers(hca_worker_count, track_receiver, state.clone(), options)?;
 
-    let acb_queue = Arc::new(Mutex::new(VecDeque::from(acb_inputs)));
+    let acb_queue = Arc::new(Mutex::new(
+        acb_inputs.into_iter().enumerate().collect::<VecDeque<_>>(),
+    ));
     let acb_handles = spawn_acb_stream_workers(
         acb_worker_count,
         acb_queue,
@@ -199,6 +204,7 @@ pub(super) struct AcbStreamingState {
     pub(super) source_files: Arc<Mutex<Vec<PathBuf>>>,
     pub(super) first_error: Arc<Mutex<Option<ExportPipelineError>>>,
     pub(super) hca_track_count: Arc<AtomicUsize>,
+    pub(super) track_claims: Arc<OrderedAcbTrackClaims>,
 }
 
 pub(super) fn spawn_hca_stream_workers(
@@ -261,7 +267,7 @@ pub(super) fn merge_hca_stream_output(state: &AcbStreamingState, output: HcaTrac
 
 pub(super) fn spawn_acb_stream_workers(
     worker_count: usize,
-    queue: Arc<Mutex<VecDeque<AcbExtractionInput>>>,
+    queue: Arc<Mutex<VecDeque<(usize, AcbExtractionInput)>>>,
     sender: std::sync::mpsc::SyncSender<HcaTrackProcessJob>,
     state: AcbStreamingState,
     options: &AcbPostProcessOptions<'_>,
@@ -287,18 +293,26 @@ pub(super) fn spawn_acb_stream_workers(
 }
 
 pub(super) fn run_acb_stream_worker(
-    queue: Arc<Mutex<VecDeque<AcbExtractionInput>>>,
+    queue: Arc<Mutex<VecDeque<(usize, AcbExtractionInput)>>>,
     sender: std::sync::mpsc::SyncSender<HcaTrackProcessJob>,
     state: AcbStreamingState,
     options: OwnedAcbPostProcessOptions,
 ) {
     while state.first_error.lock().unwrap().is_none() {
-        let Some(input) = queue.lock().unwrap().pop_front() else {
+        let Some((index, input)) = queue.lock().unwrap().pop_front() else {
             break;
         };
+        let turn = state.track_claims.turn(index);
         let worker_options = options.as_borrowed();
         match extract_acb_tracks_from_input(input, &worker_options) {
-            Ok(output) => forward_acb_stream_output(output, &sender, &state),
+            Ok(mut output) => {
+                // An abandoned turn means an earlier input failed or panicked.
+                // Nothing more is written; the loop condition sees the error
+                // and the join reports the panic.
+                if turn.claim(&output.output_dir, &mut output.hca_tracks) {
+                    forward_acb_stream_output(output, &sender, &state);
+                }
+            }
             Err(err) => {
                 set_first_error(&state.first_error, err);
                 break;
@@ -453,15 +467,24 @@ pub(crate) fn share_acb_waveforms(
     tracks
 }
 
+/// The ACBs to extract, in the order they claim track names.
+///
+/// Sorted by directory and stem rather than by discovery, so the outcome of a
+/// contested name does not depend on the bundle's object order or on the
+/// directory walk. Comparing stems puts `song.acb` ahead of `song .acb` and
+/// `song_old.acb`: the undecorated archive keeps the undecorated track names.
 pub(super) fn acb_extraction_inputs(
     acb_files: Vec<PathBuf>,
     acb_sources: Vec<NativeInMemoryMediaSource>,
 ) -> Vec<AcbExtractionInput> {
-    acb_files
+    let mut inputs = acb_files
         .into_iter()
         .map(AcbExtractionInput::File)
         .chain(acb_sources.into_iter().map(AcbExtractionInput::Memory))
-        .collect()
+        .collect::<Vec<_>>();
+    inputs
+        .sort_by_cached_key(|input| (input.path().with_extension(""), input.path().to_path_buf()));
+    inputs
 }
 
 pub(super) fn extract_acb_tracks_from_input(

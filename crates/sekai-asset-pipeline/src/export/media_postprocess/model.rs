@@ -34,6 +34,16 @@ pub(super) enum AcbExtractionInput {
     Memory(NativeInMemoryMediaSource),
 }
 
+impl AcbExtractionInput {
+    /// Where the ACB sits in the export tree, whether or not it was written.
+    pub(super) fn path(&self) -> &Path {
+        match self {
+            Self::File(path) => path,
+            Self::Memory(source) => &source.target,
+        }
+    }
+}
+
 #[derive(Clone)]
 pub(super) struct OwnedAcbPostProcessOptions {
     pub(super) output_dir: PathBuf,

@@ -12,12 +12,16 @@ pub(super) fn sample_path(name: &str) -> Option<PathBuf> {
 }
 
 pub(super) fn synthetic_hca() -> Vec<u8> {
+    synthetic_hca_tone(440.0)
+}
+
+pub(super) fn synthetic_hca_tone(frequency: f32) -> Vec<u8> {
     let sample_rate = 44_100;
     let channels = 1;
     let samples = (0..4_096)
         .map(|index| {
             let time = index as f32 / sample_rate as f32;
-            (time * 440.0 * std::f32::consts::TAU).sin() * 0.25
+            (time * frequency * std::f32::consts::TAU).sin() * 0.25
         })
         .collect::<Vec<_>>();
     let mut encoder = cridecoder::HcaEncoder::new(cridecoder::HcaEncoderConfig {
@@ -36,10 +40,18 @@ pub(super) fn synthetic_hca() -> Vec<u8> {
 
 pub(super) fn synthetic_acb(prefix: &str, track_count: usize) -> Vec<u8> {
     let hca = synthetic_hca();
+    let tracks = (0..track_count)
+        .map(|cue_id| (format!("{prefix}_{cue_id}"), hca.clone()))
+        .collect::<Vec<_>>();
+    synthetic_acb_with_tracks(&tracks)
+}
+
+/// An ACB holding exactly these `(cue name, HCA)` tracks, in order.
+pub(super) fn synthetic_acb_with_tracks(tracks: &[(String, Vec<u8>)]) -> Vec<u8> {
     let mut builder = cridecoder::AcbBuilder::new();
-    for cue_id in 0..track_count {
+    for (cue_id, (name, hca)) in tracks.iter().enumerate() {
         builder.add_track(cridecoder::TrackInput::new(
-            format!("{prefix}_{cue_id}"),
+            name.clone(),
             cue_id as u32,
             hca.clone(),
         ));
