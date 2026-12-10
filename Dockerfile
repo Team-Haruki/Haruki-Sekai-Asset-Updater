@@ -75,8 +75,12 @@ RUN groupadd --gid 10001 haruki && \
 WORKDIR /app
 COPY --from=builder --chown=10001:10001 /app/target/release/haruki-sekai-asset-updater /app/haruki-sekai-asset-updater
 
+# glibc defaults to eight malloc arenas per core, which a wide host never gives
+# back; four made export workers queue on arena locks instead. On 48 cores,
+# with the bundles already cached, the image rule ran 8.0 s at 4 arenas, 5.8 s
+# at 32 and 5.4 s uncapped, holding 0.5, 1.0 and 2.0 GiB afterwards.
 ENV TZ=Asia/Shanghai \
-    MALLOC_ARENA_MAX=4 \
+    MALLOC_ARENA_MAX=32 \
     HARUKI_MEDIA_BACKEND=ffi \
     HARUKI_ASSET_STUDIO_READ_BATCH_SIZE=32 \
     HARUKI_CONFIG_PATH=/app/haruki-asset-configs.yaml

@@ -362,6 +362,15 @@ successful uploads are not rolled back.
 - AssetStudio exports directly call the linked `unity-rs-core` library.
   `HARUKI_ASSET_STUDIO_READ_BATCH_SIZE` controls object-read chunking; the
   existing CPU budget controls concurrent blocking export work.
+- The container image sets `MALLOC_ARENA_MAX=32`. Export and encode workers
+  allocate heavily, and a small arena cap makes them wait on glibc's arena
+  locks: on a 48-core host, with the bundles already cached, the image rule
+  took 8.0 s with 4 arenas and 5.8 s with 32, the `music/short` rule 27.4 s
+  and 20.5 s. A job that downloads its bundles is bound by the download, and
+  there the larger cap saves about a tenth of the CPU time. Resident memory
+  after a job grows from about 0.5 GiB to 1 GiB. Lower it on a
+  memory-constrained host; removing the cap is slightly faster again and
+  holds about 2 GiB.
 - `resources.memory.max_in_flight_bundle_bytes` is a soft memory guard. The default
   `0` disables it. On small Linux hosts, set it to the amount of bundle work the
   process may keep in memory, for example
