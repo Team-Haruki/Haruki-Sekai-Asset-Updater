@@ -7,6 +7,7 @@ pub(super) mod encode_slots;
 pub(super) mod hca;
 pub(super) mod model;
 mod timing;
+pub(super) mod track_claims;
 pub(super) mod usm;
 
 use std::path::{Path, PathBuf};

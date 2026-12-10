@@ -1,6 +1,7 @@
 //! Post-processing audio and video.
 
 use std::fs;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use tempfile::tempdir;
@@ -18,6 +19,7 @@ use super::super::media_postprocess::hca::{process_hca_track, process_hca_tracks
 use super::super::media_postprocess::model::{
     AcbPostProcessOptions, HcaTrackProcessJob, HcaTrackProcessOptions, SharedAcbTrack,
 };
+use super::super::media_postprocess::track_claims::{AcbTrackClaims, OrderedAcbTrackClaims};
 use super::super::media_postprocess::usm::{
     convert_usm_m2v_bytes, convert_usm_m2v_path, has_extension, process_direct_usm_path,
     process_usm_file, process_usm_input_with_metrics, usm_frame_rate, usm_input_has_crid_magic,
@@ -696,4 +698,191 @@ fn media_encode_limiters_are_split_by_audio_and_video() {
 
     assert_eq!(audio.active, 1);
     assert_eq!(video.active, 1);
+}
+
+fn claim_test_track(name: &str, extension: &str, data: &[u8]) -> SharedAcbTrack {
+    SharedAcbTrack {
+        name: name.to_string(),
+        extension: extension.to_string(),
+        data: Arc::from(data),
+    }
+}
+
+/// Runs `sources` through ACB post-processing as WAV and returns the sorted
+/// outputs, on the large stack the HCA decoder needs.
+fn export_acb_sources_as_wav(
+    sources: Vec<NativeInMemoryMediaSource>,
+) -> Result<Vec<PathBuf>, crate::ExportPipelineError> {
+    std::thread::Builder::new()
+        .name("synthetic-acb-claims".to_string())
+        .stack_size(32 * 1024 * 1024)
+        .spawn(move || {
+            let mut region = processing_pipeline_options().region;
+            region.export.hca.decode = true;
+            region.export.audio.formats = vec![AudioOutputFormat::Wav];
+            let retry = RetryConfig {
+                attempts: 1,
+                initial_backoff_ms: 1,
+                max_backoff_ms: 1,
+            };
+            let output_dir = sources[0].target.parent().unwrap().to_path_buf();
+            let options = AcbPostProcessOptions {
+                output_dir: &output_dir,
+                region: &region,
+                ffmpeg_path: "ffmpeg",
+                media_backend: MediaBackend::Cli,
+                retry: &retry,
+                hca_concurrency: 2,
+                audio_encode_concurrency: 1,
+                cpu_budget: 2,
+            };
+            let mut generated = handle_acb_files(&options, 3, true, &[], sources)?.generated_files;
+            generated.sort();
+            Ok(generated)
+        })
+        .unwrap()
+        .join()
+        .unwrap()
+}
+
+#[test]
+fn acb_tracks_sharing_a_cue_name_never_share_an_output_file() {
+    let canonical = synthetic_hca_tone(440.0);
+    let stale = synthetic_hca_tone(880.0);
+    let single_cue = |hca: &[u8]| synthetic_acb_with_tracks(&[("song".to_string(), hca.to_vec())]);
+    let alone = |hca: &[u8]| {
+        let dir = tempdir().unwrap();
+        let generated = export_acb_sources_as_wav(vec![NativeInMemoryMediaSource {
+            target: dir.path().join("song.acb"),
+            payload: single_cue(hca),
+        }])
+        .unwrap();
+        assert_eq!(generated, vec![dir.path().join("song.wav")]);
+        fs::read(&generated[0]).unwrap()
+    };
+    let canonical_wav = alone(&canonical);
+    let stale_wav = alone(&stale);
+    assert_ne!(canonical_wav, stale_wav);
+
+    // Same shape as JP `music/short/0010_02`: a stale archive whose stem only
+    // differs by a trailing space, discovered ahead of the real one, plus a
+    // byte-identical copy that must not be encoded a second time.
+    for _ in 0..8 {
+        let dir = tempdir().unwrap();
+        let generated = export_acb_sources_as_wav(vec![
+            NativeInMemoryMediaSource {
+                target: dir.path().join("song .acb"),
+                payload: single_cue(&stale),
+            },
+            NativeInMemoryMediaSource {
+                target: dir.path().join("song_copy.acb"),
+                payload: single_cue(&canonical),
+            },
+            NativeInMemoryMediaSource {
+                target: dir.path().join("song.acb"),
+                payload: single_cue(&canonical),
+            },
+        ])
+        .unwrap();
+        assert_eq!(
+            generated,
+            vec![
+                dir.path().join("song.wav"),
+                dir.path().join("song__dup2.wav")
+            ]
+        );
+        assert_eq!(fs::read(&generated[0]).unwrap(), canonical_wav);
+        assert_eq!(fs::read(&generated[1]).unwrap(), stale_wav);
+    }
+}
+
+#[test]
+fn repeated_cue_names_inside_one_acb_keep_the_extractor_names() {
+    // cridecoder already tells these apart, so nothing is left to claim.
+    let dir = tempdir().unwrap();
+    let generated = export_acb_sources_as_wav(vec![NativeInMemoryMediaSource {
+        target: dir.path().join("pair.acb"),
+        payload: synthetic_acb_with_tracks(&[
+            ("cue".to_string(), synthetic_hca_tone(440.0)),
+            ("cue".to_string(), synthetic_hca_tone(880.0)),
+        ]),
+    }])
+    .unwrap();
+
+    assert_eq!(
+        generated,
+        vec![dir.path().join("cue-1.wav"), dir.path().join("cue.wav")]
+    );
+    assert_ne!(
+        fs::read(&generated[0]).unwrap(),
+        fs::read(&generated[1]).unwrap()
+    );
+}
+
+#[test]
+fn a_failing_acb_does_not_strand_the_archives_queued_behind_it() {
+    let dir = tempdir().unwrap();
+    let result = export_acb_sources_as_wav(vec![
+        NativeInMemoryMediaSource {
+            target: dir.path().join("a_broken.acb"),
+            payload: b"not an acb".to_vec(),
+        },
+        NativeInMemoryMediaSource {
+            target: dir.path().join("b_valid.acb"),
+            payload: synthetic_acb("valid", 2),
+        },
+    ]);
+
+    assert!(result.is_err());
+}
+
+#[test]
+fn track_claims_skip_taken_suffixes_and_keep_formats_and_directories_apart() {
+    let mut claims = AcbTrackClaims::default();
+    let mut tracks = vec![
+        claim_test_track("a", "hca", b"one"),
+        claim_test_track("a__dup2", "hca", b"two"),
+        claim_test_track("a", "HCA", b"three"),
+        claim_test_track("a", "adx", b"four"),
+        claim_test_track("a", "hca", b"one"),
+    ];
+    claims.claim_tracks(Path::new("out"), &mut tracks);
+    let names = tracks
+        .iter()
+        .map(|track| format!("{}.{}", track.name, track.extension))
+        .collect::<Vec<_>>();
+    assert_eq!(names, ["a.hca", "a__dup2.hca", "a__dup3.HCA", "a.adx"]);
+
+    let mut elsewhere = vec![claim_test_track("a", "hca", b"three")];
+    claims.claim_tracks(Path::new("elsewhere"), &mut elsewhere);
+    assert_eq!(elsewhere[0].name, "a");
+}
+
+#[test]
+fn ordered_track_claims_follow_input_order_and_release_waiters_on_failure() {
+    let claims = Arc::new(OrderedAcbTrackClaims::default());
+    let first = claims.turn(0);
+    let second = claims.turn(1);
+    let late = std::thread::spawn(move || {
+        let mut tracks = vec![claim_test_track("a", "hca", b"late")];
+        let claimed = second.claim(Path::new("out"), &mut tracks);
+        (claimed, tracks)
+    });
+    // Let the later input reach its wait; the outcome is the same if it has not.
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    let mut tracks = vec![claim_test_track("a", "hca", b"early")];
+    assert!(first.claim(Path::new("out"), &mut tracks));
+    assert_eq!(tracks[0].name, "a");
+    let (claimed, tracks) = late.join().unwrap();
+    assert!(claimed);
+    assert_eq!(tracks[0].name, "a__dup2");
+
+    let failed = claims.turn(2);
+    let stranded = claims.turn(3);
+    let waiter = std::thread::spawn(move || {
+        let mut tracks = vec![claim_test_track("b", "hca", b"never written")];
+        stranded.claim(Path::new("out"), &mut tracks)
+    });
+    drop(failed);
+    assert!(!waiter.join().unwrap());
 }
