@@ -27,14 +27,16 @@ jobs:
 
   rust-ffi:
     name: Rust (media-ffi)
-    uses: seiunx-dev/ci-templates/.github/workflows/rust-ci.yml@v1
+    uses: seiunx-dev/ci-templates/.github/workflows/rust-ci.yml@6c3ac56187866304ae7b17d388b33ef4e7248467
     with:
       cache-key-prefix: rust-ffi
-      container: debian:trixie-slim # ffmpeg 7.1 dev libs, same as the runtime image
+      container: docker.io/library/debian:trixie-slim # ffmpeg 7.1 dev libs, same as the runtime image
       apt-packages: clang pkg-config libavcodec-dev libavdevice-dev libavformat-dev libavutil-dev libswresample-dev libswscale-dev
       fmt: false
       feature-sets: --features haruki-sekai-asset-updater/media-ffi
       test-feature-sets: --features haruki-sekai-asset-updater/media-ffi
+    secrets:
+      DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
 
   # Custom job: no template measures coverage of the changed lines; the old sonar.yml
   # enforced diff-cover >= 90% on PRs, so it stays here, fed by rust-ci's coverage artifact.
