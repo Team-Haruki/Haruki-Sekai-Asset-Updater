@@ -76,7 +76,9 @@ jobs:
       contents: read
       packages: write
       pull-requests: read
-    uses: seiunx-dev/ci-templates/.github/workflows/docker.yml@v1
+    uses: seiunx-dev/ci-templates/.github/workflows/docker.yml@0b33e2b94bd227e2f074f8a95fd6e36a0e6727d2
+    secrets:
+      DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
     with:
       defer-moving-tags: true # push :sha-* right away; :main moves after CI OK (docker-tags)
       cache-backend: registry
