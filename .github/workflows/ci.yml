@@ -27,7 +27,7 @@ jobs:
 
   rust-ffi:
     name: Rust (media-ffi)
-    uses: seiunx-dev/ci-templates/.github/workflows/rust-ci.yml@6c3ac56187866304ae7b17d388b33ef4e7248467
+    uses: seiunx-dev/ci-templates/.github/workflows/rust-ci.yml@9ce637dab44626a8009b99fbca3b6ed34a23b6eb
     with:
       cache-key-prefix: rust-ffi
       container: docker.io/library/debian:trixie-slim # ffmpeg 7.1 dev libs, same as the runtime image
@@ -78,7 +78,7 @@ jobs:
       contents: read
       packages: write
       pull-requests: read
-    uses: seiunx-dev/ci-templates/.github/workflows/docker.yml@0b33e2b94bd227e2f074f8a95fd6e36a0e6727d2
+    uses: seiunx-dev/ci-templates/.github/workflows/docker.yml@9ce637dab44626a8009b99fbca3b6ed34a23b6eb
     secrets:
       DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
     with:
