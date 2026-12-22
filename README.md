@@ -286,10 +286,13 @@ next job.
 With `catalog_dir` set, a job that leaves every selected bundle on disk publishes
 the decrypted catalogue as `catalogs/<asset version>.msgpack` and names it in
 `current.json`. The catalogue before it is kept, older ones are deleted. While a
-selected bundle is missing or could not be updated, both stay as they were; a
-failure in the ordinary export does not hold them back. The directory holds one
-version of each bundle, not a snapshot per catalogue, so during a job some files
-are already newer than the published catalogue.
+selected bundle could not be downloaded, both stay as they were; a failure in the
+ordinary export does not hold them back. A catalogue can name a bundle that the
+CDN does not have. When the CDN refuses a bundle with 403 or 404 but still serves
+another one, the catalogue is published without it. `missing` in `current.json`
+names it if it is not on disk, and every job asks for it again. The directory holds one version of
+each bundle, not a snapshot per catalogue, so during a job some files are already
+newer than the published catalogue.
 
 Do not run a release before 7.7.0 on a shared directory with `raw_bundles` still
 set: it writes into the existing file and so changes it for every region.

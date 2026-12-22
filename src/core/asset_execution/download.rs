@@ -242,7 +242,13 @@ impl AssetExecutionContext {
             });
         }
         let download_started = Instant::now();
-        let fetch = self.fetch_deobfuscated_bundle(app_config, task).await?;
+        let fetch = match self.fetch_deobfuscated_bundle(app_config, task).await {
+            Ok(fetch) => fetch,
+            Err(error) => {
+                self.settle_failed_raw_bundle(task, error).await?;
+                return Ok(None);
+            }
+        };
         Self::send_progress(
             progress,
             ExecutionProgressUpdate::BundleDownloaded {
@@ -305,7 +311,10 @@ impl AssetExecutionContext {
         progress: &Option<UnboundedSender<ExecutionProgressUpdate>>,
     ) -> Result<(), AssetExecutionError> {
         let download_started = Instant::now();
-        let fetch = self.fetch_deobfuscated_bundle(app_config, task).await?;
+        let fetch = match self.fetch_deobfuscated_bundle(app_config, task).await {
+            Ok(fetch) => fetch,
+            Err(error) => return self.settle_failed_raw_bundle(task, error).await,
+        };
         Self::send_progress(
             progress,
             ExecutionProgressUpdate::BundleDownloaded {
