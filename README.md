@@ -294,8 +294,45 @@ names it if it is not on disk, and every job asks for it again. The directory ho
 each bundle, not a snapshot per catalogue, so during a job some files are already
 newer than the published catalogue.
 
+`link_dirs` names directories of other files in the tree, such as `ui`, that a
+region takes over from its `share_with` regions: every job hard-links the files
+in them into its own `catalog_dir`. The updater does not create or change the
+originals.
+
 Do not run a release before 7.7.0 on a shared directory with `raw_bundles` still
 set: it writes into the existing file and so changes it for every region.
+
+### Files for a costume viewer
+
+A browser cannot load a whole catalogue or a region's costume tables. Two settings
+add what a costume viewer reads instead:
+
+- `raw_bundles.costume_catalog` lists patterns for the bundles the viewer uses.
+  They, and what they depend on, go into `catalogs/<asset version>.costume.msgpack`
+  with only the hash, CRC, size and dependencies of each. `costumeCatalog` in
+  `current.json` names it.
+- `costume_master` cuts the master data into `master/characters/<id>.json`, one
+  file per game character, in every enabled region with a `catalog_dir`. A file has
+  the character's rows of the costume tables and `costume3dSources`: how each
+  costume was first given out (card, shop, gacha, pass, pack, event or from the
+  start), the year, and which regions have it if `jp` does not.
+
+`costume_master` is independent of the asset jobs. Every `interval_secs` it asks
+`{registry_url}/v1/master/{region}/current` for the region's tables, downloads
+those with a new SHA-256 and rewrites the files of the regions they matter to. The
+other regions' costumes are compared with `jp`, so `jp` has to be enabled.
+`table_urls` can name a faster place to download a region's tables from, with
+`{commit}` and `{name}` filled in from the registry's answer; a file that does not
+have the SHA-256 the registry names is fetched from the registry instead. While a
+region cannot be read, its last files stay. Cutting all five regions takes a few
+seconds and up to 2 GB of memory.
+
+It also keeps `dataVersion`, `appHash` and, outside Nuverse regions, `appVersion` in
+`current.json` up to date. `/healthz` reports it as `costume_master`, with the
+number of consecutive failed polls.
+
+The catalogues and the character files have a gzip copy next to them (`.gz`) for web
+servers that serve precompressed files.
 
 ## Runtime app versions
 

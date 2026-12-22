@@ -18,7 +18,7 @@ use super::schema::{AppConfig, ConcurrencyConfig, CURRENT_CONFIG_VERSION};
 use super::tuning::available_cpu_count;
 use super::validate::{
     validate_app_version_sync, validate_asset_studio_read_kinds, validate_auth_config,
-    validate_region_names, validate_regions, validate_runtime_settings,
+    validate_costume_master, validate_region_names, validate_regions, validate_runtime_settings,
     warn_media_fallback_backend_options,
 };
 
@@ -124,6 +124,7 @@ impl AppConfig {
         validate_runtime_settings(self)?;
         validate_auth_config(&self.server.auth)?;
         validate_app_version_sync(&self.app_version_sync)?;
+        validate_costume_master(self)?;
         validate_regions(self)?;
         validate_asset_studio_read_kinds(&self.backends.asset_studio.read_kinds)?;
         warn_media_fallback_backend_options(&self.backends.media);
@@ -151,6 +152,15 @@ impl AppConfig {
             .iter()
             .filter_map(|(name, region)| region.enabled.then_some(name.clone()))
             .collect()
+    }
+
+    /// The enabled regions that publish a raw-bundle catalogue, and where.
+    pub(crate) fn catalog_dirs(&self) -> impl Iterator<Item = (&str, &Path)> {
+        self.regions.iter().filter_map(|(name, region)| {
+            let raw_bundles = region.export.raw_bundles.as_ref()?;
+            let dir = raw_bundles.catalog_dir.as_deref()?;
+            region.enabled.then(|| (name.as_str(), Path::new(dir)))
+        })
     }
 
     fn resolve_env_overrides(&mut self) -> Result<(), ConfigError> {

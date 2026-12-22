@@ -28,6 +28,7 @@ pub struct AppConfig {
     pub storage: StorageConfig,
     pub git_sync: GitSyncConfig,
     pub app_version_sync: AppVersionSyncConfig,
+    pub costume_master: CostumeMasterConfig,
     pub regions: BTreeMap<String, RegionConfig>,
 }
 
@@ -44,6 +45,7 @@ impl Default for AppConfig {
             storage: StorageConfig::default(),
             git_sync: GitSyncConfig::default(),
             app_version_sync: AppVersionSyncConfig::default(),
+            costume_master: CostumeMasterConfig::default(),
             regions: BTreeMap::new(),
         }
     }
@@ -639,6 +641,41 @@ impl Default for AppVersionSyncConfig {
     }
 }
 
+/// Master data for a costume viewer, cut into one file per character:
+/// `master/characters/<id>.json` in the `catalog_dir` of every enabled region
+/// that has one.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CostumeMasterConfig {
+    pub enabled: bool,
+    /// Base URL of the master registry, which names each region's current
+    /// tables: `{registry_url}/v1/master/{region}/current`.
+    pub registry_url: String,
+    /// Where to download tables from before asking the registry, by region:
+    /// a URL with `{name}` and, optionally, `{commit}`. The registry's digests
+    /// are checked either way.
+    pub table_urls: BTreeMap<String, String>,
+    /// Seconds between two polls.
+    pub interval_secs: u64,
+    /// Timeout of one request, in seconds.
+    pub request_timeout_secs: u64,
+    /// Where downloaded tables and the state of the published files are kept.
+    pub cache_dir: String,
+}
+
+impl Default for CostumeMasterConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            registry_url: String::new(),
+            table_urls: BTreeMap::new(),
+            interval_secs: 300,
+            request_timeout_secs: 60,
+            cache_dir: "./Data/costume-master".to_string(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct GitSyncConfig {
@@ -815,6 +852,12 @@ pub struct RawBundleExportConfig {
     /// Where `current.json` and `catalogs/<version>.msgpack` are published once
     /// every selected bundle is on disk. Omit to publish neither.
     pub catalog_dir: Option<String>,
+    /// Bundles of a costume viewer. They, and what they depend on, make up a
+    /// smaller catalogue, `catalogs/<version>.costume.msgpack`.
+    pub costume_catalog: Vec<String>,
+    /// Directories under the `catalog_dir` of the `share_with` regions whose
+    /// files this region hard-links into its own.
+    pub link_dirs: Vec<String>,
 }
 
 /// A bundle matching `pattern` is replaced by the one named by substituting
