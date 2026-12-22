@@ -522,16 +522,7 @@ impl AssetExecutionContext {
         };
         let output = self.raw_bundle_output_path(&task.bundle_path)?;
         let source = fetch.path.clone();
-        let file = blocking(move || {
-            replace_file(&output, |temporary| {
-                std::fs::copy(&source, temporary).map(|_| ())
-            })?;
-            FileStamp::read(&output).map_err(|source| AssetExecutionError::WriteRawBundle {
-                path: output,
-                source,
-            })
-        })
-        .await?;
+        let file = blocking(move || copy_raw_bundle(&source, &output)).await?;
         ledger.record(
             &task.bundle_path,
             RawBundleEntry {
@@ -669,6 +660,16 @@ fn is_published_catalog(name: &str) -> bool {
     name.strip_prefix("catalogs/")
         .and_then(|name| name.strip_suffix(".msgpack"))
         .is_some_and(|version| !version.is_empty() && !version.contains(['/', '\\']))
+}
+
+fn copy_raw_bundle(source: &Path, output: &Path) -> Result<FileStamp, AssetExecutionError> {
+    replace_file(output, |temporary| {
+        std::fs::copy(source, temporary).map(|_| ())
+    })?;
+    FileStamp::read(output).map_err(|source| AssetExecutionError::WriteRawBundle {
+        path: output.to_path_buf(),
+        source,
+    })
 }
 
 /// Puts what `write` creates at a temporary path into place in one step, so a
