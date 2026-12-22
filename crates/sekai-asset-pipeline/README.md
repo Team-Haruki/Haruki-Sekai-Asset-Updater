@@ -24,7 +24,7 @@ provider transport:
 - SQS/Lambda acknowledgement or long-running job state;
 - batching, progress, and cancellation;
 - S3 or filesystem publication;
-- download records, Haruki 3D, and Git synchronization.
+- download records and Git synchronization.
 
 ## Single-bundle API
 

@@ -775,7 +775,6 @@ pub struct RegionExportConfig {
     #[serde(default = "default_asset_studio_export_types")]
     pub asset_studio_types: Vec<String>,
     pub raw_bundles: Option<RawBundleExportConfig>,
-    pub haruki_3d: Haruki3dExportConfig,
     pub usm: UsmExportConfig,
     pub acb: AcbExportConfig,
     pub hca: HcaExportConfig,
@@ -790,7 +789,6 @@ impl Default for RegionExportConfig {
             by_category: false,
             asset_studio_types: default_asset_studio_export_types(),
             raw_bundles: None,
-            haruki_3d: Haruki3dExportConfig::default(),
             usm: UsmExportConfig::default(),
             acb: AcbExportConfig::default(),
             hca: HcaExportConfig::default(),
@@ -807,54 +805,24 @@ pub struct RawBundleExportConfig {
     pub output_dir: Option<String>,
     pub include: Vec<String>,
     pub exclude: Vec<String>,
+    /// Bundles left out when the catalogue also has their replacement.
+    pub superseded: Vec<SupersededBundles>,
+    /// Regions, in order of preference, whose raw bundles this one hard-links
+    /// instead of downloading when the catalogues list the same content.
+    pub share_with: Vec<String>,
+    /// Bundles shared by name alone, even where the regions' builds differ.
+    pub share_by_name: Vec<String>,
+    /// Where `current.json` and `catalogs/<version>.msgpack` are published once
+    /// every selected bundle is on disk. Omit to publish neither.
+    pub catalog_dir: Option<String>,
 }
 
+/// A bundle matching `pattern` is replaced by the one named by substituting
+/// `by` for the match (`$1` and friends refer to its groups).
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default)]
-pub struct Haruki3dExportConfig {
-    pub enabled: bool,
-    pub exporter_path: String,
-    pub master_dir: String,
-    pub work_dir: String,
-    pub manifest_file: String,
-    pub staging_dir: String,
-    pub output_dir: String,
-    pub shared_content_store: String,
-    pub compiled_content_store: String,
-    pub process_concurrency: usize,
-    pub convert_model_textures: bool,
-    pub role_character3d_ids: Vec<i64>,
-    pub include: Vec<String>,
-    pub exclude: Vec<String>,
-    pub cleanup_work_dir_after_success: bool,
-    pub cleanup_work_dir_after_failure: bool,
-    pub cleanup_staging_after_success: bool,
-    pub cleanup_staging_after_failure: bool,
-}
-
-impl Default for Haruki3dExportConfig {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            exporter_path: String::new(),
-            master_dir: String::new(),
-            work_dir: String::new(),
-            manifest_file: String::new(),
-            staging_dir: String::new(),
-            output_dir: String::new(),
-            shared_content_store: String::new(),
-            compiled_content_store: String::new(),
-            process_concurrency: 0,
-            convert_model_textures: false,
-            role_character3d_ids: Vec::new(),
-            include: Vec::new(),
-            exclude: Vec::new(),
-            cleanup_work_dir_after_success: true,
-            cleanup_work_dir_after_failure: true,
-            cleanup_staging_after_success: true,
-            cleanup_staging_after_failure: false,
-        }
-    }
+pub struct SupersededBundles {
+    pub pattern: String,
+    pub by: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1228,63 +1196,6 @@ raw_bundles:
             vec!["^live_pv/model/characterv2/".to_string()]
         );
         assert_eq!(raw_bundles.exclude, vec!["/debug/".to_string()]);
-    }
-
-    #[test]
-    fn parses_haruki_3d_export_config() {
-        let yaml = r#"
-haruki_3d:
-  enabled: true
-  exporter_path: /app/haruki-3d/exporter/Haruki-3D-Exporter
-  master_dir: /app/data/masterdata
-  work_dir: /app/data/3d-work
-  manifest_file: /app/data/3d-output/haruki-3d-export-manifest.json
-  output_dir: /app/data/3d-output
-  shared_content_store: /app/data/3d-output-cas
-  compiled_content_store: /app/data/3d-compiled-cache
-  process_concurrency: 16
-  convert_model_textures: true
-  role_character3d_ids:
-    - 5
-  include:
-    - ^live_pv/model/characterv2/
-  exclude:
-    - /debug/
-  cleanup_work_dir_after_success: true
-  cleanup_work_dir_after_failure: false
-"#;
-
-        let export: RegionExportConfig = yaml_serde::from_str(yaml).unwrap();
-
-        assert!(export.haruki_3d.enabled);
-        assert_eq!(
-            export.haruki_3d.exporter_path,
-            "/app/haruki-3d/exporter/Haruki-3D-Exporter"
-        );
-        assert_eq!(export.haruki_3d.work_dir, "/app/data/3d-work");
-        assert_eq!(
-            export.haruki_3d.manifest_file,
-            "/app/data/3d-output/haruki-3d-export-manifest.json"
-        );
-        assert_eq!(export.haruki_3d.output_dir, "/app/data/3d-output");
-        assert_eq!(
-            export.haruki_3d.shared_content_store,
-            "/app/data/3d-output-cas"
-        );
-        assert_eq!(
-            export.haruki_3d.compiled_content_store,
-            "/app/data/3d-compiled-cache"
-        );
-        assert_eq!(export.haruki_3d.process_concurrency, 16);
-        assert!(export.haruki_3d.convert_model_textures);
-        assert_eq!(export.haruki_3d.role_character3d_ids, vec![5]);
-        assert_eq!(
-            export.haruki_3d.include,
-            vec!["^live_pv/model/characterv2/".to_string()]
-        );
-        assert_eq!(export.haruki_3d.exclude, vec!["/debug/".to_string()]);
-        assert!(export.haruki_3d.cleanup_work_dir_after_success);
-        assert!(!export.haruki_3d.cleanup_work_dir_after_failure);
     }
 
     #[test]

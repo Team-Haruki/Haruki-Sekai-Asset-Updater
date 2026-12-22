@@ -1,6 +1,6 @@
 //! Planning a request and running it to completion.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
@@ -8,7 +8,6 @@ use tokio::sync::{mpsc, RwLock, Semaphore};
 use tokio::time::{sleep, timeout, Duration};
 use uuid::Uuid;
 
-use super::haruki_3d::spawn_haruki_3d_child_job;
 use super::progress::{progress_consumer, push_progress_event};
 use super::state::{
     complete_dry_run_job, complete_job_snapshot, finish_cancelled, finish_failed, is_cancelled,
@@ -33,7 +32,6 @@ pub(super) struct PlanningContext {
     pub(super) cancel_flags: Arc<RwLock<HashMap<Uuid, Arc<AtomicBool>>>>,
     pub(super) job_semaphore: Option<Arc<Semaphore>>,
     pub(super) region_locks: RegionLockMap,
-    pub(super) haruki_3d_active: Arc<RwLock<HashSet<String>>>,
 }
 
 pub(super) enum PlanningDisposition {
@@ -244,20 +242,7 @@ pub(super) async fn finish_successful_execution(
         finish_cancelled(&context.jobs, id, "job cancelled".to_string()).await;
         return Ok(());
     }
-    if complete_job_snapshot(&context.jobs, id, request, region, summary).await {
-        return Ok(());
-    }
-    if request.mode == AssetUpdateMode::Update && region.export.haruki_3d.enabled {
-        spawn_haruki_3d_child_job(
-            context.jobs.clone(),
-            context.cancel_flags.clone(),
-            context.haruki_3d_active.clone(),
-            context.config.clone(),
-            id,
-            request.clone(),
-        )
-        .await;
-    }
+    complete_job_snapshot(&context.jobs, id, request, region, summary).await;
     Ok(())
 }
 
@@ -277,7 +262,6 @@ mod tests {
             cancel_flags: Arc::new(RwLock::new(HashMap::new())),
             job_semaphore: None,
             region_locks: Arc::new(RwLock::new(HashMap::new())),
-            haruki_3d_active: Arc::new(RwLock::new(HashSet::new())),
         }
     }
 

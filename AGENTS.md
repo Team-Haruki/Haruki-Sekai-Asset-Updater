@@ -92,7 +92,7 @@
 - 共享 pipeline crate 直接调用 `unity-rs-core` 的纯 Rust API，这是唯一的资产引擎运行路径。
 - `unity-rs-core`、`cridecoder` 和可选的 `rsmpeg` 由
   `sekai-asset-pipeline` crate 统一持有；主服务通过该 crate 使用这些能力。
-- 共享 crate 不得反向依赖 Axum、JobManager、下载记录、OpenDAL 发布、Haruki 3D
+- 共享 crate 不得反向依赖 Axum、JobManager、下载记录、OpenDAL 发布
   或 Git 同步等应用层能力。
 - FFmpeg 是仅存的外部运行依赖（使用 media FFI feature 时链接其系统库）。
 - FFmpeg 必须是 7.x：`rsmpeg` 的绑定与版本强绑定，更高版本会在 rsmpeg 内部报类型错误，
@@ -153,8 +153,8 @@ Pull Request 的变更代码覆盖率同样不得低于 90%。CI 的 `Diff cover
   确认 `tests/logging.rs` 通过。
 - AssetStudio 集成（CI 可选）：
   确认 `tests/assetstudio_real.rs` 通过。
-- Docker/3D 导出器构建输入：
-  确认 `tests/dockerfile_haruki_3d.rs` 通过。
+- Docker 镜像与示例配置默认值：
+  确认 `tests/container_defaults.rs` 通过。
 
 ## 7. 对代理的特殊要求
 

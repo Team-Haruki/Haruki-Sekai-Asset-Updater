@@ -26,7 +26,7 @@
 - `sekai-asset-pipeline` 持有 provider/manifest 数据结构、crypto、安全路径、
   `unity-rs-core`、`cridecoder`、可选 `rsmpeg` 和确定性产物清单。
 - `sekai-asset-client` 持有版本、Cookie、manifest HTTP 和有界原子下载。
-- Axum、JobManager、批量调度、下载记录、OpenDAL 发布、Haruki 3D 和 Git
+- Axum、JobManager、批量调度、下载记录、OpenDAL 发布和 Git
   同步只属于主服务；共享 crate 不得反向依赖这些能力。
 
 不要再生成以下旧结构：

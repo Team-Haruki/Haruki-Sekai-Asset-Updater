@@ -108,7 +108,7 @@ without importing the long-running service.
 
 Application concerns deliberately remain in the root package: Axum, job state,
 batch concurrency, cancellation, download records, storage publication,
-Haruki 3D, and Git synchronization. A queue worker such as AWS Lambda can depend
+and Git synchronization. A queue worker such as AWS Lambda can depend
 on the two shared crates without importing those long-running service concerns. See
 [`crates/sekai-asset-client/README.md`](crates/sekai-asset-client/README.md) and
 [`crates/sekai-asset-pipeline/README.md`](crates/sekai-asset-pipeline/README.md)
@@ -247,9 +247,52 @@ deobfuscated caches without hash sidecars remain readable when their size
 matches current asset info.
 
 With a cache directory configured, `mode: "prefetch_raw_bundles"` prefetches
-every StartApp/OnDemand bundle selected by the region filters into that cache;
-`export.raw_bundles` continues to control the optional second raw-bundle copy in
-the asset output tree.
+every StartApp/OnDemand bundle selected by the region filters into that cache.
+Without one it runs the raw bundle export below and nothing else.
+
+### Raw bundle export
+
+`regions.<region>.export.raw_bundles` writes original bundles, deobfuscated but
+not unpacked, to `<output_dir>/<bundle path>.bundle` (default `output_dir`:
+`<asset_save_dir>/AssetBundles`). Both job modes run it.
+
+- `include` and `exclude` are regular expressions over bundle paths; an empty
+  `include` selects every bundle. The region's `filters` do not apply, so a
+  bundle skipped there can still be exported raw.
+- Everything a selected bundle depends on is exported with it, including
+  bundles that `exclude` matches.
+- `superseded` leaves a match out when the catalogue also has the bundle that
+  replaces it.
+- Exported revisions are kept next to the region's download record, in
+  `<record name>.raw_bundles.json`. A bundle is fetched again when its catalogue
+  row changes or its file is missing or altered.
+- The CDN can rebuild a bundle under an unchanged row. The first job of a new
+  asset version therefore compares every bundle's `ETag` (one HEAD request each)
+  and fetches the ones that differ. A `prefetch_raw_bundles` job does so every
+  time. A bundle shared from another region is checked by that region's jobs.
+- Files are replaced in one step, and bundles that leave the catalogue are kept.
+
+Several regions can share one copy of what they have in common. A region with
+`share_with: ["jp"]` hard-links every bundle that jp has already exported with the
+same content, and downloads only the rest. `share_by_name` extends this to
+bundles whose builds differ but are interchangeable, such as costume models; do
+not use it for localized ones. Each region's directory stays complete, so readers
+need not know which files are shared. The regions must be on one filesystem and
+export the same platform (it is part of the provider's URL templates), and a copy
+of the tree needs hard links preserved (`rsync -H`) to stay small. Run the shared
+region first; a copy made before it has the bundle is replaced by a link on the
+next job.
+
+With `catalog_dir` set, a job that leaves every selected bundle on disk publishes
+the decrypted catalogue as `catalogs/<asset version>.msgpack` and names it in
+`current.json`. The catalogue before it is kept, older ones are deleted. While a
+selected bundle is missing or could not be updated, both stay as they were; a
+failure in the ordinary export does not hold them back. The directory holds one
+version of each bundle, not a snapshot per catalogue, so during a job some files
+are already newer than the published catalogue.
+
+Do not run a release before 7.7.0 on a shared directory with `raw_bundles` still
+set: it writes into the existing file and so changes it for every region.
 
 ## Runtime app versions
 

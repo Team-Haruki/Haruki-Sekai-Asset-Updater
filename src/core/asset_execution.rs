@@ -6,16 +6,16 @@
 
 mod cache;
 mod download;
-mod haruki_3d;
 mod model;
 mod planning;
 mod progress;
 mod provider;
+mod raw_bundles;
 mod runner;
 #[cfg(test)]
 mod test_support;
 
-pub use model::{AssetExecutionContext, Haruki3dExportSummary};
+pub use model::AssetExecutionContext;
 pub use planning::should_download_bundle;
 pub use progress::ExecutionProgressUpdate;
 pub use provider::fetch_live_asset_bundle_info;

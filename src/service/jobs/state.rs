@@ -56,14 +56,14 @@ pub(super) async fn complete_job_snapshot(
     request: &AssetUpdateRequest,
     region: &RegionConfig,
     summary: ExecutionSummary,
-) -> bool {
+) {
     let mut job_map = jobs.write().await;
     let Some(job) = job_map.get_mut(&id) else {
-        return false;
+        return;
     };
     if job.status == JobStatus::Cancelled {
         job.updated_at = chrono::Utc::now();
-        return true;
+        return;
     }
     let completed = summary.completed_downloads;
     let failed = summary.failed_downloads;
@@ -77,7 +77,6 @@ pub(super) async fn complete_job_snapshot(
     } else {
         mark_job_completed(job, id, now, completed, failed, total);
     }
-    false
 }
 
 pub(super) fn mark_all_downloads_failed(
@@ -224,8 +223,7 @@ mod tests {
 
     /// The race this guards: a cancel lands while the pipeline is finishing, so
     /// the execution path arrives with a successful summary for a job the user
-    /// has already been told is cancelled. Reporting it completed would be a
-    /// lie, and spawning the 3D child job off it would do real work.
+    /// has already been told is cancelled. Reporting it completed would be a lie.
     #[tokio::test]
     async fn completion_does_not_resurrect_a_cancelled_job() {
         let jobs: Arc<RwLock<HashMap<Uuid, JobSnapshot>>> = Arc::new(RwLock::new(HashMap::new()));
@@ -236,7 +234,7 @@ mod tests {
 
         let request = request("jp");
         let region = RegionConfig::default();
-        let stopped = complete_job_snapshot(
+        complete_job_snapshot(
             &jobs,
             id,
             &request,
@@ -252,8 +250,9 @@ mod tests {
         )
         .await;
 
-        assert!(stopped, "a cancelled job must stop the completion path");
-        assert_eq!(jobs.read().await[&id].status, JobStatus::Cancelled);
+        let jobs = jobs.read().await;
+        assert_eq!(jobs[&id].status, JobStatus::Cancelled);
+        assert!(jobs[&id].execution.is_none());
     }
 
     fn summary(completed: usize, failed: usize) -> ExecutionSummary {
@@ -278,23 +277,16 @@ mod tests {
         jobs.write().await.insert(failed_id, failed);
         let region = RegionConfig::default();
 
-        assert!(
-            !complete_job_snapshot(
-                &jobs,
-                Uuid::new_v4(),
-                &request("jp"),
-                &region,
-                summary(1, 0),
-            )
-            .await
-        );
-        assert!(
-            !complete_job_snapshot(&jobs, success_id, &request("jp"), &region, summary(1, 0),)
-                .await
-        );
-        assert!(
-            !complete_job_snapshot(&jobs, failed_id, &request("en"), &region, summary(0, 2),).await
-        );
+        complete_job_snapshot(
+            &jobs,
+            Uuid::new_v4(),
+            &request("jp"),
+            &region,
+            summary(1, 0),
+        )
+        .await;
+        complete_job_snapshot(&jobs, success_id, &request("jp"), &region, summary(1, 0)).await;
+        complete_job_snapshot(&jobs, failed_id, &request("en"), &region, summary(0, 2)).await;
 
         let jobs = jobs.read().await;
         assert_eq!(jobs[&success_id].status, JobStatus::Completed);

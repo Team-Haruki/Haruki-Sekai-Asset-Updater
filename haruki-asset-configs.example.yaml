@@ -168,35 +168,41 @@ regions:
         direct_mp4: true
       audio:
         formats: ["mp3"] # wav | flac | mp3
-      haruki_3d:
-        enabled: false
-        exporter_path: "/app/haruki-3d/exporter/Haruki-3D-Exporter"
-        master_dir: "/app/data/haruki-sekai-master/master"
-        # Per-region 3D state is kept under <work_dir>/<region>/: downloaded_assets.json is the
-        # independent successful-export ledger, bundle_sha256.json is the compiled-cache index,
-        # and version-named subdirectories are disposable raw-bundle staging.
-        work_dir: "/app/data/3d-work"
-        manifest_file: "/app/data/3d-output/haruki-3d-export-manifest.json"
-        output_dir: "/app/data/3d-output"
-        shared_content_store: "/app/data/3d-output-cas"
-        compiled_content_store: "/app/data/3d-compiled-cache"
-        process_concurrency: 0 # 0 = exporter auto CPU count; set a fixed value such as 16 for bounded full 3D export
-        convert_model_textures: false # textures are exported separately; avoid duplicate ModelConverter PNG work
-        role_character3d_ids:
-          - 5
-        include:
-          - "^live_pv/model/characterv2/body/"
-          - "^live_pv/model/characterv2/face/"
-          - "^live_pv/model/characterv2/head_optional/"
-          - "^live_pv/model/characterv2/color_variation/body/"
-          - "^live_pv/model/characterv2/color_variation/face/"
-          - "^live_pv/model/characterv2/color_variation/head_optional/"
-          - "^live_pv/model/character/head_optional/"
-          - "^live_pv/model/character/color_variation/head_optional/"
-          - "^character/motion/costume_setting/"
-        exclude: []
-        cleanup_work_dir_after_success: true # removes only the completed version staging directory; persistent ledgers remain
-        cleanup_work_dir_after_failure: true
+      # Writes the selected bundles deobfuscated but otherwise untouched, as <output_dir>/<bundle path>.bundle.
+      # What they depend on is always added, `filters` do not apply, and an unchanged bundle is not fetched
+      # again. The patterns below cover what the 3D players request. Sizes are for jp 7.2.0; keep the groups you need.
+      # raw_bundles:
+      #   output_dir: "./Data/raw-bundles/jp/ios/bundles" # default: <asset_save_dir>/AssetBundles
+      #   catalog_dir: "./Data/raw-bundles/jp/ios" # current.json and catalogs/; omit to publish neither
+      #   include: # empty = every bundle
+      #     # 3D costumes (CostumeShop kernel), 16 GB
+      #     - "^live_pv/model/character(v2)?/(body|face|head_optional|color_variation)/"
+      #     - "^character/motion/costume_setting/"
+      #     - "^model3d/motion/(common|result)/"
+      #     - "^shader/live$"
+      #     # MV, Virtual Live and StreamingLive players, 48 GB together with the costumes
+      #     - "^(live_pv|virtual_live|streaming_live|model3d|shader|stamp|character_icon)/"
+      #     - "^stamp_balloon$"
+      #     - "^music/(long|jacket|music_score)/"
+      #     - "^sound/(virtual_live|menu)/"
+      #     - "^thumbnail/(avatar_motion_trim|virtual_live_item)$"
+      #     # 2D MVs shown on StreamingLive and lobby screens, 11 GB
+      #     - "^live/2dmode/(original_mv|sekai_mv)/"
+      #     # MySEKAI player, 1.3 GB
+      #     - "^mysekai/"
+      #     # Desktop player menus, 0.2 GB
+      #     - "^character/member_cutout_trm/"
+      #     - "^thumbnail/(costume|penlight|avatar_(coordinate|costume|accessory))$"
+      #   exclude: [] # not applied to dependencies
+      #   superseded: # left out when the catalogue also has the replacement
+      #     - pattern: "^live_pv/model/character/"
+      #       by: "live_pv/model/characterv2/"
+      #   # In another region: hard-link what these regions already have instead of storing it again.
+      #   # share_with: ["jp"] # same content; in order of preference, on the same filesystem and platform
+      #   # share_by_name: # also where the regions' builds differ, so not for localized bundles
+      #   #   - "^live_pv/model/character(v2)?/"
+      #   #   - "^character/motion/costume_setting/"
+      #   #   - "^model3d/motion/"
     upload:
       enabled: false
       publish_asset_index: false # requires S3/FS root ending in {region}-assets; publish only after complete jobs

@@ -1,5 +1,7 @@
 //! Adapting Haruki region configuration to the shared asset client.
 
+use std::sync::Arc;
+
 use super::model::{AssetExecutionContext, DownloadTask};
 use crate::core::config::{AppConfig, RegionProviderConfig};
 use crate::core::errors::AssetExecutionError;
@@ -101,9 +103,9 @@ impl AssetExecutionContext {
                 region: self.region_name.clone(),
             }
         })?;
-        let manifest = self
+        let (manifest, bytes) = self
             .client
-            .fetch_manifest(
+            .fetch_manifest_with_bytes(
                 &release,
                 ManifestCrypto {
                     aes_key_hex,
@@ -112,6 +114,7 @@ impl AssetExecutionContext {
             )
             .await?;
         self.resolved_release = Some(release);
+        self.raw_catalog = self.publishes_raw_catalog().then(|| Arc::new(bytes));
         Ok(manifest)
     }
 

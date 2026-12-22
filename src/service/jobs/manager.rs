@@ -1,6 +1,6 @@
 //! The job manager: the public surface, and the locks and limits it owns.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
@@ -29,7 +29,6 @@ pub struct JobManager {
     /// Per-region locks serializing execution so concurrent same-region jobs can't clobber each
     /// other's download record (lost updates) or share a temp path mid-export.
     pub(super) region_locks: RegionLockMap,
-    pub(super) haruki_3d_active: Arc<RwLock<HashSet<String>>>,
     /// Runtime app/Unity versions, applied to a job's config when it is created.
     pub(super) versions: RuntimeVersions,
 }
@@ -51,7 +50,6 @@ impl JobManager {
             cancel_flags: Arc::new(RwLock::new(HashMap::new())),
             job_semaphore,
             region_locks: Arc::new(RwLock::new(HashMap::new())),
-            haruki_3d_active: Arc::new(RwLock::new(HashSet::new())),
             versions,
         }
     }
@@ -117,7 +115,6 @@ impl JobManager {
             .values()
             .map(|job| JobListEntry {
                 id: job.id,
-                parent_job_id: job.parent_job_id,
                 kind: job.kind.clone(),
                 region: job.region.clone(),
                 status: job.status.clone(),
@@ -207,7 +204,6 @@ impl JobManager {
             cancel_flags: self.cancel_flags.clone(),
             job_semaphore: self.job_semaphore.clone(),
             region_locks: self.region_locks.clone(),
-            haruki_3d_active: self.haruki_3d_active.clone(),
         };
         tokio::spawn(run_planning(context, id, request));
     }

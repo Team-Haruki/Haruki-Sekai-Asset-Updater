@@ -31,7 +31,10 @@ pub use codec::{
     export_usm_to_memory, file_has_usm_magic, has_usm_magic, read_usm_metadata, CodecSummary,
     CODEC_BACKEND,
 };
-pub use crypto::{decrypt_asset_bundle_info, deobfuscate, deobfuscate_owned};
+pub use crypto::{
+    decode_asset_bundle_info, decrypt_asset_bundle_info, decrypt_asset_bundle_info_bytes,
+    deobfuscate, deobfuscate_owned,
+};
 pub use error::{CodecError, ExportPipelineError, PipelineError};
 pub use export::{
     export_unity_asset_bundle_payloads, export_unity_asset_bundle_payloads_with_registry,

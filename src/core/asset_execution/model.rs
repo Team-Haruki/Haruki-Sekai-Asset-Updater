@@ -1,6 +1,5 @@
 //! The types the execution path moves around.
 
-use std::collections::HashSet;
 use std::ops::Deref;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -8,12 +7,10 @@ use std::time::Instant;
 
 use tokio::sync::OwnedSemaphorePermit;
 
+use super::raw_bundles::RawBundleLedger;
 use crate::core::config::RegionConfig;
-use crate::core::download_records::DownloadRecord;
 use crate::core::models::AssetUpdateRequest;
-use sekai_asset_pipeline::{
-    AssetBundleInfo, ResolvedBundle, ResolvedRelease, UnityAssetBundlePayloadExport,
-};
+use sekai_asset_pipeline::{ResolvedBundle, ResolvedRelease, UnityAssetBundlePayloadExport};
 
 #[cfg(test)]
 impl BundleFetchSource {
@@ -45,6 +42,8 @@ pub(super) struct BundleFetch {
     /// Deobfuscated file ready to pass directly to unity-rs.
     pub(super) path: PathBuf,
     pub(super) decoded_bytes: u64,
+    /// The provider's `ETag`; a cache hit has none.
+    pub(super) etag: Option<String>,
     #[cfg_attr(not(test), allow(dead_code))]
     pub(super) source: BundleFetchSource,
     /// Keeps network-only downloads alive until the application has copied or
@@ -67,12 +66,6 @@ pub(super) struct NativeBundlePostProcessJob {
     pub(super) _memory_permit: Option<OwnedSemaphorePermit>,
 }
 
-#[derive(Debug, Clone, Default)]
-pub struct Haruki3dExportSummary {
-    pub matched_bundles: usize,
-    pub downloaded_bundles: usize,
-}
-
 #[derive(Debug, Clone)]
 pub struct AssetExecutionContext {
     pub(super) client: sekai_asset_client::SekaiAssetClient,
@@ -83,34 +76,21 @@ pub struct AssetExecutionContext {
     /// Resolved when the run was prepared, so execution cannot disagree with
     /// the plan the caller was shown.
     pub(super) download_record_file: String,
-}
-
-pub(super) struct Haruki3dExportPlan {
-    pub(super) config: crate::core::config::Haruki3dExportConfig,
-    pub(super) info: AssetBundleInfo,
-    pub(super) tasks: Vec<DownloadTask>,
-    pub(super) pending_tasks: Vec<DownloadTask>,
-    pub(super) pending_paths: HashSet<String>,
-    pub(super) downloaded_assets: DownloadRecord,
-    pub(super) record_path: PathBuf,
-    pub(super) dependency_index_path: PathBuf,
-    pub(super) asset_root: PathBuf,
-    pub(super) work_run_dir: PathBuf,
-}
-
-pub(super) struct BundleWritePlan {
-    pub(super) raw_target: Option<PathBuf>,
-    pub(super) haruki_3d_target: Option<PathBuf>,
-    pub(super) bundle_hash_index: Option<Arc<std::sync::Mutex<DownloadRecord>>>,
-    pub(super) bundle_hash_index_key: String,
+    /// Set when a run starts and the region exports raw bundles.
+    pub(super) raw_bundle_ledger: Option<Arc<RawBundleLedger>>,
+    /// The catalogue as the provider sent it, kept only if it will be published.
+    pub(super) raw_catalog: Option<Arc<Vec<u8>>>,
 }
 
 #[derive(Debug, Clone)]
 pub(crate) struct DownloadTask {
     pub(crate) bundle: ResolvedBundle,
     pub(crate) priority: usize,
+    /// Export the bundle's payloads and enter it in the region's download record.
     pub(crate) export_payloads: bool,
-    pub(crate) stage_haruki_3d: bool,
+    /// Set to copy the bundle into the raw-bundle tree: what its catalogue row
+    /// says the content is, for the raw ledger.
+    pub(crate) raw_content: Option<String>,
 }
 
 impl Deref for DownloadTask {

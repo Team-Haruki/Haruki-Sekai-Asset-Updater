@@ -58,8 +58,8 @@ Notes:
 - `mode` defaults to `update`. `prefetch_raw_bundles` downloads selected bundles
   without unity-rs export. When `execution.asset_bundle_cache_dir` is set, this
   mode fills the reusable deobfuscated cache for every StartApp/OnDemand bundle
-  matched by the region filters; otherwise it retains the legacy
-  `export.raw_bundles`-only behavior.
+  matched by the region filters. Either way it also runs the region's
+  `export.raw_bundles`, as `update` does.
 - Normal `update` jobs also read and populate the configured bundle cache, so a
   subsequent full unity-rs validation does not redownload unchanged bundles.
 

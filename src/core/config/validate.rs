@@ -9,9 +9,9 @@ use std::collections::BTreeMap;
 use crate::core::errors::ConfigError;
 
 use super::schema::{
-    AppConfig, AppVersionSyncConfig, AudioExportConfig, AuthConfig, CryptoConfig,
-    Haruki3dExportConfig, ImageBackend, ImageBackendConfig, ImageExportConfig, MediaBackend,
-    MediaBackendConfig, RegionConfig, VideoExportConfig,
+    AppConfig, AppVersionSyncConfig, AudioExportConfig, AuthConfig, CryptoConfig, ImageBackend,
+    ImageBackendConfig, ImageExportConfig, MediaBackend, MediaBackendConfig, RegionConfig,
+    VideoExportConfig,
 };
 
 pub(super) fn validate_region_names(config: &AppConfig) -> Result<(), ConfigError> {
@@ -119,13 +119,12 @@ pub(super) fn validate_regions(config: &AppConfig) -> Result<(), ConfigError> {
         validate_image_export_config(region_name, &region.export.images)?;
         validate_video_export_config(region_name, &region.export.video)?;
         validate_audio_export_config(region_name, &region.export.audio)?;
-        validate_haruki_3d_export_config(region_name, &region.export.haruki_3d)?;
         if region.enabled {
             validate_region_crypto(region_name, &region.crypto)?;
             validate_region_filter_regexes(region_name, region)?;
         }
     }
-    Ok(())
+    validate_raw_bundle_sharing(&config.regions)
 }
 
 pub(super) fn validate_region_crypto(
@@ -203,6 +202,54 @@ pub(super) fn validate_region_filter_regexes(
             &format!("regions.{region_name}.export.raw_bundles.exclude"),
             &raw_bundles.exclude,
         )?;
+        validate_regex_patterns(
+            &format!("regions.{region_name}.export.raw_bundles.share_by_name"),
+            &raw_bundles.share_by_name,
+        )?;
+        let superseded: Vec<_> = raw_bundles
+            .superseded
+            .iter()
+            .map(|entry| entry.pattern.clone())
+            .collect();
+        validate_regex_patterns(
+            &format!("regions.{region_name}.export.raw_bundles.superseded"),
+            &superseded,
+        )?;
+    }
+    Ok(())
+}
+
+/// Every region a raw export links from must export raw bundles itself, and the
+/// links must not form a circle: two regions sharing by name would otherwise
+/// keep handing each other the copy that should have been updated.
+pub(super) fn validate_raw_bundle_sharing(
+    regions: &BTreeMap<String, RegionConfig>,
+) -> Result<(), ConfigError> {
+    fn sources<'a>(
+        regions: &'a BTreeMap<String, RegionConfig>,
+        name: &str,
+    ) -> Option<&'a [String]> {
+        let raw_bundles = regions.get(name)?.export.raw_bundles.as_ref()?;
+        Some(&raw_bundles.share_with)
+    }
+    for name in regions.keys() {
+        let mut pending: Vec<&String> = sources(regions, name).unwrap_or_default().iter().collect();
+        let mut seen = std::collections::BTreeSet::new();
+        while let Some(source) = pending.pop() {
+            let next = sources(regions, source).filter(|_| source != name);
+            let Some(next) = next else {
+                return Err(ConfigError::InvalidValue {
+                    field: format!("regions.{name}.export.raw_bundles.share_with"),
+                    value: source.clone(),
+                    expected: "another region that exports raw bundles and does not itself \
+                               share, directly or not, with this one"
+                        .to_string(),
+                });
+            };
+            if seen.insert(source) {
+                pending.extend(next);
+            }
+        }
     }
     Ok(())
 }
@@ -289,55 +336,6 @@ pub(super) fn validate_audio_export_config(
             field: format!("regions.{region_name}.export.audio.formats"),
             value: "[]".to_string(),
             expected: "at least one of wav, flac, or mp3".to_string(),
-        });
-    }
-    Ok(())
-}
-
-pub(super) fn validate_haruki_3d_export_config(
-    region_name: &str,
-    haruki_3d: &Haruki3dExportConfig,
-) -> Result<(), ConfigError> {
-    if !haruki_3d.enabled {
-        return Ok(());
-    }
-    for (field, value) in [
-        ("exporter_path", &haruki_3d.exporter_path),
-        ("master_dir", &haruki_3d.master_dir),
-        ("output_dir", &haruki_3d.output_dir),
-        ("manifest_file", &haruki_3d.manifest_file),
-    ] {
-        if value.trim().is_empty() {
-            return Err(ConfigError::InvalidValue {
-                field: format!("regions.{region_name}.export.haruki_3d.{field}"),
-                value: value.clone(),
-                expected: "a non-empty path".to_string(),
-            });
-        }
-    }
-    if haruki_3d.work_dir.trim().is_empty() && haruki_3d.staging_dir.trim().is_empty() {
-        return Err(ConfigError::InvalidValue {
-            field: format!("regions.{region_name}.export.haruki_3d.work_dir"),
-            value: haruki_3d.work_dir.clone(),
-            expected: "a non-empty path".to_string(),
-        });
-    }
-    if haruki_3d.include.is_empty() {
-        return Err(ConfigError::InvalidValue {
-            field: format!("regions.{region_name}.export.haruki_3d.include"),
-            value: "[]".to_string(),
-            expected: "at least one include pattern".to_string(),
-        });
-    }
-    if let Some(value) = haruki_3d
-        .role_character3d_ids
-        .iter()
-        .find(|value| **value <= 0)
-    {
-        return Err(ConfigError::InvalidValue {
-            field: format!("regions.{region_name}.export.haruki_3d.role_character3d_ids"),
-            value: value.to_string(),
-            expected: "positive character3d ids".to_string(),
         });
     }
     Ok(())
@@ -532,8 +530,44 @@ mod tests {
     }
 
     #[test]
+    fn raw_bundle_sharing_needs_an_exporting_region_and_no_circle() {
+        let config = |links: &[(&str, Option<&[&str]>)]| {
+            let mut config = AppConfig::default();
+            for (name, share_with) in links {
+                let mut region = RegionConfig::default();
+                region.export.raw_bundles =
+                    share_with.map(|names| super::super::schema::RawBundleExportConfig {
+                        share_with: names.iter().map(|name| (*name).to_string()).collect(),
+                        ..Default::default()
+                    });
+                config.regions.insert((*name).to_string(), region);
+            }
+            config
+        };
+        let chain: &[(&str, Option<&[&str]>)] = &[
+            ("jp", Some(&[])),
+            ("en", Some(&["jp"])),
+            ("tw", Some(&["jp", "en"])),
+        ];
+        config(chain).validate().unwrap();
+
+        let circle: &[(&str, Option<&[&str]>)] = &[
+            ("jp", Some(&["tw"])),
+            ("en", Some(&["jp"])),
+            ("tw", Some(&["en"])),
+        ];
+        let itself: &[(&str, Option<&[&str]>)] = &[("jp", Some(&["jp"]))];
+        let unknown: &[(&str, Option<&[&str]>)] = &[("en", Some(&["jp"]))];
+        let not_exporting: &[(&str, Option<&[&str]>)] = &[("en", Some(&["jp"])), ("jp", None)];
+        for links in [circle, itself, unknown, not_exporting] {
+            let error = config(links).validate().unwrap_err();
+            assert!(error.to_string().contains("share_with"), "{error}");
+        }
+    }
+
+    #[test]
     fn rejects_unimplemented_pjsk_read_kinds() {
-        // Model packages flow through the haruki_3d raw-bundle pipeline and
+        // Model packages are exported as raw bundles (`export.raw_bundles`) and
         // Live2D clips use `motion3`. Accepting these names here would silently
         // drop every Animator/AnimationClip export.
         for (asset_type, kind) in [
@@ -581,7 +615,7 @@ mod tests {
     }
 
     #[test]
-    fn validates_names_auth_crypto_filters_formats_and_haruki_3d_fields() {
+    fn validates_names_auth_crypto_filters_and_formats() {
         let mut config = AppConfig::default();
         config
             .regions
@@ -626,13 +660,26 @@ mod tests {
         region.filters.skip = vec!["skip$".to_string()];
         region.filters.priority = vec!["priority".to_string()];
         region.export.raw_bundles = Some(super::super::schema::RawBundleExportConfig {
-            output_dir: None,
             include: vec!["^raw/".to_string()],
             exclude: vec!["tmp$".to_string()],
+            share_by_name: vec!["^body/".to_string()],
+            superseded: vec![super::super::schema::SupersededBundles {
+                pattern: "^v1/".to_string(),
+                by: "v2/".to_string(),
+            }],
+            ..Default::default()
         });
         assert!(validate_region_filter_regexes("jp", &region).is_ok());
-        region.export.raw_bundles.as_mut().unwrap().exclude = vec!["(".to_string()];
-        assert!(validate_region_filter_regexes("jp", &region).is_err());
+        let good = region.export.raw_bundles.clone().unwrap();
+        let invalid = || vec!["(".to_string()];
+        let mut bad = [good.clone(), good.clone(), good.clone()];
+        bad[0].exclude = invalid();
+        bad[1].share_by_name = invalid();
+        bad[2].superseded[0].pattern = "(".to_string();
+        for raw_bundles in bad {
+            region.export.raw_bundles = Some(raw_bundles);
+            assert!(validate_region_filter_regexes("jp", &region).is_err());
+        }
 
         assert!(
             validate_image_export_config("jp", &ImageExportConfig { formats: vec![] }).is_err()
@@ -648,37 +695,6 @@ mod tests {
         assert!(
             validate_audio_export_config("jp", &AudioExportConfig { formats: vec![] }).is_err()
         );
-
-        let mut haruki = Haruki3dExportConfig {
-            enabled: true,
-            ..Haruki3dExportConfig::default()
-        };
-        for field in ["exporter_path", "master_dir", "output_dir", "manifest_file"] {
-            haruki.exporter_path = "/exporter".to_string();
-            haruki.master_dir = "/master".to_string();
-            haruki.output_dir = "/out".to_string();
-            haruki.manifest_file = "/out/manifest".to_string();
-            match field {
-                "exporter_path" => haruki.exporter_path.clear(),
-                "master_dir" => haruki.master_dir.clear(),
-                "output_dir" => haruki.output_dir.clear(),
-                "manifest_file" => haruki.manifest_file.clear(),
-                _ => unreachable!(),
-            }
-            assert!(validate_haruki_3d_export_config("jp", &haruki).is_err());
-        }
-        haruki.exporter_path = "/exporter".to_string();
-        haruki.master_dir = "/master".to_string();
-        haruki.output_dir = "/out".to_string();
-        haruki.manifest_file = "/out/manifest".to_string();
-        assert!(validate_haruki_3d_export_config("jp", &haruki).is_err());
-        haruki.work_dir = "/work".to_string();
-        assert!(validate_haruki_3d_export_config("jp", &haruki).is_err());
-        haruki.include = vec!["^live/".to_string()];
-        haruki.role_character3d_ids = vec![-1];
-        assert!(validate_haruki_3d_export_config("jp", &haruki).is_err());
-        haruki.role_character3d_ids = vec![1];
-        assert!(validate_haruki_3d_export_config("jp", &haruki).is_ok());
 
         assert!(validate_asset_studio_read_kinds(&BTreeMap::from([(
             "".to_string(),

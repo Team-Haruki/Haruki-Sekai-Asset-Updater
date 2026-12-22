@@ -14,7 +14,6 @@ use crate::core::models::{JobSnapshot, JobStatus};
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct JobListEntry {
     pub id: Uuid,
-    pub parent_job_id: Option<Uuid>,
     pub kind: String,
     pub region: String,
     pub status: JobStatus,

@@ -257,7 +257,7 @@ mod tests {
 
     use super::super::schema::{
         default_asset_studio_export_types, AssetHttpVersion, BackendsConfig, ImageBackend,
-        ImagePngCompression, MediaBackend,
+        ImagePngCompression, MediaBackend, RegionExportConfig,
     };
     use super::super::test_support::{env_lock, restore_env};
 
@@ -353,7 +353,7 @@ asset_studio:
     }
 
     #[test]
-    fn example_config_advertises_current_haruki_3d_pipeline_selectors() {
+    fn example_config_exports_every_type_without_raw_bundles() {
         let config_path =
             Path::new(env!("CARGO_MANIFEST_DIR")).join("haruki-asset-configs.example.yaml");
         let config = AppConfig::load_from_path(config_path).unwrap();
@@ -379,68 +379,64 @@ asset_studio:
 
         assert!(
             jp.export.raw_bundles.is_none(),
-            "the default example must not enable legacy raw bundle retention"
+            "the default example must not enable the raw bundle export"
         );
+    }
 
-        let haruki_3d = &jp.export.haruki_3d;
-        for expected in [
-            "live_pv/model/characterv2/body/",
-            "live_pv/model/characterv2/face/",
-            "live_pv/model/characterv2/head_optional/",
-            "live_pv/model/characterv2/color_variation/body/",
-            "live_pv/model/characterv2/color_variation/face/",
-            "live_pv/model/characterv2/color_variation/head_optional/",
-            "live_pv/model/character/head_optional/",
-            "live_pv/model/character/color_variation/head_optional/",
-            "character/motion/costume_setting/",
+    /// One bundle of every family the 3D players request, and some they never do.
+    #[test]
+    fn example_raw_bundle_patterns_cover_the_3d_players() {
+        use crate::core::regions::{compile_patterns, matches_any};
+
+        // The block is commented out in the example; read it as a user enabling it would.
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("haruki-asset-configs.example.yaml");
+        let example = std::fs::read_to_string(path).unwrap();
+        let block: String = example
+            .lines()
+            .skip_while(|line| line.trim() != "# raw_bundles:")
+            .map_while(|line| line.strip_prefix("      # "))
+            .map(|line| format!("{line}\n"))
+            .collect();
+        let export: RegionExportConfig = yaml_serde::from_str(&block).unwrap();
+        let raw_bundles = export.raw_bundles.unwrap();
+        assert_eq!(raw_bundles.superseded.len(), 1);
+        assert!(raw_bundles.catalog_dir.is_some());
+        let include = compile_patterns(&raw_bundles.include);
+        assert_eq!(include.len(), 13);
+
+        for bundle in [
+            "live_pv/model/characterv2/body/99/0001/ladies_s",
+            "live_pv/model/characterv2/face/common",
+            "live_pv/model/character/face/21/0001",
+            "live_pv/model/character/color_variation/head_optional/0001/a01/01",
+            "live_pv/mv_data/0112",
+            "live_pv/timeline/0001/camera",
+            "character/motion/costume_setting/01_00",
+            "character/member_cutout_trm/res001_no001",
+            "model3d/motion/common/default",
+            "model3d/motion/result/01",
+            "shader/live",
+            "shader/rp_common",
+            "virtual_live/avatar/motion",
+            "streaming_live/data/2nd_live_anv",
+            "live/2dmode/sekai_mv/0005",
+            "music/long/se_0112_01",
+            "sound/virtual_live/lobby_bgm/a",
+            "stamp_balloon",
+            "thumbnail/costume",
+            "mysekai/site/house/01",
         ] {
-            assert!(
-                haruki_3d
-                    .include
-                    .iter()
-                    .any(|value| value.contains(expected)),
-                "haruki_3d.include should retain {expected}"
-            );
+            assert!(matches_any(&include, bundle), "{bundle} must be selected");
         }
-
-        assert!(
-            haruki_3d.master_dir.contains("haruki-sekai-master/master"),
-            "haruki_3d.master_dir should point at the upstream masterdata checkout"
-        );
-        assert!(
-            haruki_3d.output_dir.contains("3d-output"),
-            "haruki_3d.output_dir should point at a stable runtime root"
-        );
-        assert!(
-            haruki_3d.manifest_file.contains("3d-output"),
-            "haruki_3d.manifest_file should live beside the stable runtime root"
-        );
-        assert!(
-            haruki_3d.role_character3d_ids.contains(&5),
-            "haruki_3d.role_character3d_ids should include a v1 smoke role runtime"
-        );
-        assert_eq!(
-            haruki_3d.process_concurrency, 0,
-            "haruki_3d.process_concurrency should default to exporter auto in the example config"
-        );
-        for expected in [
-            "live_pv/model/characterv2/body/",
-            "live_pv/model/characterv2/face/",
-            "live_pv/model/characterv2/head_optional/",
-            "live_pv/model/characterv2/color_variation/body/",
-            "live_pv/model/characterv2/color_variation/face/",
-            "live_pv/model/characterv2/color_variation/head_optional/",
-            "live_pv/model/character/head_optional/",
-            "live_pv/model/character/color_variation/head_optional/",
-            "character/motion/costume_setting/",
+        for bundle in [
+            "character/member/res001_no001",
+            "event/event_a/screen",
+            "live2d/model/01ichika",
+            "music/short/0001",
+            "sound/actionset/voice/a",
+            "thumbnail/chara",
         ] {
-            assert!(
-                haruki_3d
-                    .include
-                    .iter()
-                    .any(|value| value.contains(expected)),
-                "haruki_3d.include should stage {expected}"
-            );
+            assert!(!matches_any(&include, bundle), "{bundle} must be left out");
         }
     }
 

@@ -50,7 +50,6 @@ pub enum JobPhase {
     FetchingAssetInfo,
     PlanningDownloads,
     DownloadingBundles,
-    Exporting3dRuntime,
     PersistingState,
     SyncingChartHashes,
     Cancelled,
@@ -159,7 +158,6 @@ pub struct ExecutionSummary {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct JobSnapshot {
     pub id: Uuid,
-    pub parent_job_id: Option<Uuid>,
     pub kind: String,
     pub region: String,
     pub asset_version: Option<String>,
@@ -184,7 +182,6 @@ impl JobSnapshot {
         let now = Utc::now();
         Self {
             id: Uuid::new_v4(),
-            parent_job_id: None,
             kind: match request.mode {
                 AssetUpdateMode::Update => "asset_update".to_string(),
                 AssetUpdateMode::PrefetchRawBundles => "raw_bundle_prefetch".to_string(),
