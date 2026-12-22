@@ -242,7 +242,8 @@ from the motion's `Live2DBuildMotionMetaData` object.
 Set `execution.asset_bundle_cache_dir` (for example
 `./Data/asset-bundle-cache`) to keep deobfuscated bundles below
 `<cache>/<region>/<bundle path>`. Normal update jobs consult this cache before
-the CDN, and cache misses are downloaded and persisted for later runs. Existing
+the CDN, and cache misses are downloaded and persisted for later runs. A bundle
+that only the raw bundle export below wants is not kept there. Existing
 deobfuscated caches without hash sidecars remain readable when their size
 matches current asset info.
 
@@ -264,13 +265,48 @@ not unpacked, to `<output_dir>/<bundle path>.bundle` (default `output_dir`:
 - `superseded` leaves a match out when the catalogue also has the bundle that
   replaces it.
 - Exported revisions are kept next to the region's download record, in
-  `<record name>.raw_bundles.json`. A bundle is fetched again when its catalogue
-  row changes or its file is missing or altered.
+  `<record name>.raw_bundles.json` (`.raw_bundles.android.json` for Android). A
+  bundle is fetched again when its catalogue row changes or its file is missing or
+  altered.
 - The CDN can rebuild a bundle under an unchanged row. The first job of a new
   asset version therefore compares every bundle's `ETag` (one HEAD request each)
   and fetches the ones that differ. A `prefetch_raw_bundles` job does so every
   time. A bundle shared from another region is checked by that region's jobs.
 - Files are replaced in one step, and bundles that leave the catalogue are kept.
+
+The bundles are those of the region's `platform`, `ios` (the default) or
+`android`, which replaces `{platform}` in the provider's `asset_version_url`,
+`asset_info_url_template` and `asset_bundle_url_template`. A template that spells
+the platform out keeps working and is not changed by the setting.
+`raw_bundles.platform` exports the other platform's bundles while images, audio and
+everything else still come from the region's. It needs `{platform}` in the
+templates, and a tree of its own:
+
+```yaml
+regions:
+  tw:
+    platform: ios
+    provider:
+      kind: nuverse
+      asset_version_url: "https://cdn.example/{app_version}/Release/online/{platform}/version"
+      asset_info_url_template: "https://cdn.example/{app_version}/Release/online/{platform}{asset_version}/AssetBundleInfoNew.json"
+      asset_bundle_url_template: "https://cdn.example/{app_version}/Release/online/{bundle_path}"
+    export:
+      raw_bundles:
+        platform: android
+        output_dir: "./Data/raw-bundles/tw/android/bundles"
+        catalog_dir: "./Data/raw-bundles/tw/android"
+```
+
+Such a job reads both platforms' catalogues, and a Nuverse region's `current.json`
+names the release that platform is at. If the other platform's catalogue cannot be
+fetched, the ordinary export is finished first and the job then fails.
+
+Which platform to choose depends on the reader. The bundles have the same names on
+both, nearly the same dependencies, and take up about the same space. The main
+difference is the shaders: iOS bundles carry only Metal programs, Android ones Vulkan
+and OpenGL ES. Some textures and meshes are also stored in another format. A Unity
+player built for one of the two platforms loads only its own.
 
 Several regions can share one copy of what they have in common. A region with
 `share_with: ["jp"]` hard-links every bundle that jp has already exported with the
@@ -281,8 +317,8 @@ only, since the others can have a costume of their own under the same name in
 another colour or an unfinished build. It also leaves out a bundle whose size is
 off by more than 1% and 4 KB: there the region has changed the model. Each region's directory stays complete, so readers
 need not know which files are shared. The regions must be on one filesystem and
-export the same platform (it is part of the provider's URL templates), and a copy
-of the tree needs hard links preserved (`rsync -H`) to stay small. Run the shared
+export the same platform, and a copy of the tree needs hard links preserved
+(`rsync -H`) to stay small. Run the shared
 region first; a copy made before it has the bundle is replaced by a link on the
 next job.
 

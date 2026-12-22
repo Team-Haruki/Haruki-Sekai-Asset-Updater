@@ -57,8 +57,8 @@ impl AssetExecutionContext {
         } else {
             Vec::new()
         };
-        let tasks = self
-            .add_raw_bundle_tasks(app_config, tasks, &info, &cancel_flag)
+        let (raw_context, tasks) = self
+            .plan_raw_bundles(app_config, tasks, &info, &cancel_flag)
             .await?;
         let discovered_bundles = info.bundles.len();
         let queued_downloads = tasks.len();
@@ -75,7 +75,7 @@ impl AssetExecutionContext {
                 discovered = discovered_bundles,
                 "no bundles to prefetch"
             );
-            self.finish_raw_bundles().await?;
+            raw_context.finish_raw_bundles().await?;
             return Ok(ExecutionSummary {
                 discovered_bundles,
                 queued_downloads: 0,
@@ -109,7 +109,11 @@ impl AssetExecutionContext {
         );
 
         let spawn_prefetch_task = |joins: &mut JoinSet<_>, task: DownloadTask| {
-            let ctx = execution_context.clone();
+            let ctx = if task.export_payloads {
+                execution_context.clone()
+            } else {
+                raw_context.clone()
+            };
             let semaphore = semaphore.clone();
             let memory_limiter = memory_limiter.clone();
             let app_config = app_config_cloned.clone();
@@ -163,7 +167,7 @@ impl AssetExecutionContext {
             }
         }
         // Saved before a cancellation is reported: the finished copies stay on disk.
-        self.finish_raw_bundles().await?;
+        raw_context.finish_raw_bundles().await?;
         outcome?;
 
         Ok(ExecutionSummary {
@@ -331,7 +335,11 @@ impl AssetExecutionContext {
         app_config: &AppConfig,
         task: &DownloadTask,
     ) -> Result<BundleFetch, AssetExecutionError> {
-        let Some(cache_dir) = configured_asset_bundle_cache_dir(app_config) else {
+        // Only a payload export reads the cache, and a raw bundle can be another
+        // platform's.
+        let cache_dir =
+            configured_asset_bundle_cache_dir(app_config).filter(|_| task.export_payloads);
+        let Some(cache_dir) = cache_dir else {
             let temporary_directory =
                 tempfile::tempdir().map_err(|source| AssetExecutionError::CreateTempDir {
                     path: std::env::temp_dir(),

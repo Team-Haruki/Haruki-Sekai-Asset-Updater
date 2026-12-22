@@ -23,7 +23,7 @@ pub fn select_region<'a>(
 }
 
 pub fn build_url_preview(region: &RegionConfig, request: &AssetUpdateRequest) -> UrlPreview {
-    match &region.provider {
+    match &region.provider_for(region.platform) {
         RegionProviderConfig::ColorfulPalette {
             asset_info_url_template,
             asset_bundle_url_template,
@@ -167,7 +167,9 @@ pub fn download_priority_compiled(priority_patterns: &[Regex], bundle_name: &str
 mod tests {
     use std::collections::BTreeMap;
 
-    use crate::core::config::{AppConfig, RegionConfig, RegionFiltersConfig, RegionProviderConfig};
+    use crate::core::config::{
+        AppConfig, GamePlatform, RegionConfig, RegionFiltersConfig, RegionProviderConfig,
+    };
     use crate::core::models::{AssetUpdateMode, AssetUpdateRequest};
 
     use super::{build_url_preview, download_priority, select_region, should_skip_bundle};
@@ -219,6 +221,34 @@ mod tests {
             .asset_bundle_url_template
             .contains("https://bundle/production/abc123/6.0.0/deadbeef/{bundle_path}"));
         assert!(!preview.notes.is_empty());
+    }
+
+    #[test]
+    fn the_region_platform_is_filled_in() {
+        let mut region = RegionConfig {
+            provider: RegionProviderConfig::Nuverse {
+                asset_version_url: "https://version/{platform}/version".into(),
+                app_version: "4.2.0".into(),
+                asset_info_url_template: "https://info/{platform}{asset_version}".into(),
+                asset_bundle_url_template: "https://bundle/{bundle_path}".into(),
+                required_cookies: false,
+                cookie_bootstrap_url: None,
+            },
+            ..RegionConfig::default()
+        };
+        for (platform, name) in [
+            (GamePlatform::Ios, "ios"),
+            (GamePlatform::Android, "android"),
+        ] {
+            region.platform = platform;
+            let preview = build_url_preview(&region, &empty_request());
+            assert_eq!(
+                preview.asset_version_lookup_url,
+                Some(format!("https://version/{name}/version"))
+            );
+            let info = format!("https://info/{name}<resolved-at-runtime>");
+            assert_eq!(preview.asset_info_url, Some(info));
+        }
     }
 
     #[test]

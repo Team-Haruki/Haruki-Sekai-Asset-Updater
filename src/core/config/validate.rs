@@ -238,6 +238,16 @@ pub(super) fn validate_region_filter_regexes(
         &filters.priority,
     )?;
     if let Some(raw_bundles) = &region.export.raw_bundles {
+        let platform = region.raw_bundle_platform();
+        if platform != region.platform && !region.provider.has_platform_placeholder() {
+            return Err(ConfigError::InvalidValue {
+                field: format!("regions.{region_name}.export.raw_bundles.platform"),
+                value: platform.as_str().to_string(),
+                expected: "the region's own platform, or `{platform}` where the provider's URL \
+                           templates name it"
+                    .to_string(),
+            });
+        }
         validate_regex_patterns(
             &format!("regions.{region_name}.export.raw_bundles.include"),
             &raw_bundles.include,
@@ -277,9 +287,10 @@ pub(super) fn validate_region_filter_regexes(
     Ok(())
 }
 
-/// Every region a raw export links from must export raw bundles itself, and the
-/// links must not form a circle: two regions sharing by name would otherwise
-/// keep handing each other the copy that should have been updated.
+/// Every region a raw export links from must export raw bundles of the same
+/// platform itself, and the links must not form a circle: two regions sharing by
+/// name would otherwise keep handing each other the copy that should have been
+/// updated.
 pub(super) fn validate_raw_bundle_sharing(
     regions: &BTreeMap<String, RegionConfig>,
 ) -> Result<(), ConfigError> {
@@ -290,17 +301,20 @@ pub(super) fn validate_raw_bundle_sharing(
         let raw_bundles = regions.get(name)?.export.raw_bundles.as_ref()?;
         Some(&raw_bundles.share_with)
     }
-    for name in regions.keys() {
+    for (name, region) in regions {
         let mut pending: Vec<&String> = sources(regions, name).unwrap_or_default().iter().collect();
         let mut seen = std::collections::BTreeSet::new();
         while let Some(source) = pending.pop() {
-            let next = sources(regions, source).filter(|_| source != name);
+            let next = sources(regions, source).filter(|_| {
+                source != name
+                    && regions[source].raw_bundle_platform() == region.raw_bundle_platform()
+            });
             let Some(next) = next else {
                 return Err(ConfigError::InvalidValue {
                     field: format!("regions.{name}.export.raw_bundles.share_with"),
                     value: source.clone(),
-                    expected: "another region that exports raw bundles and does not itself \
-                               share, directly or not, with this one"
+                    expected: "another region that exports raw bundles of the same platform and \
+                               does not itself share, directly or not, with this one"
                         .to_string(),
                 });
             };
@@ -449,7 +463,9 @@ pub(super) fn validate_asset_studio_read_kind(field: &str, value: &str) -> Resul
 mod tests {
     use super::*;
 
-    use crate::core::config::{RawBundleExportConfig, RegionExportConfig};
+    use crate::core::config::{
+        GamePlatform, RawBundleExportConfig, RegionExportConfig, RegionProviderConfig,
+    };
     use crate::core::errors::ConfigError;
 
     #[test]
@@ -694,6 +710,50 @@ regions:
             let error = config(links).validate().unwrap_err();
             assert!(error.to_string().contains("share_with"), "{error}");
         }
+    }
+
+    #[test]
+    fn a_raw_bundle_platform_needs_url_templates_that_can_name_it() {
+        let mut config: AppConfig = yaml_serde::from_str(
+            "regions:
+  jp:
+    provider:
+      kind: colorful_palette
+      asset_info_url_template: 'https://info/{asset_version}/os/ios'
+      asset_bundle_url_template: 'https://bundle/{platform}/{bundle_path}'
+      profile: production
+      profile_hashes: {}
+    export:
+      raw_bundles: {platform: android}
+  en:
+    platform: android
+    export:
+      raw_bundles: {share_with: [jp]}
+",
+        )
+        .unwrap();
+        let check = |config: &AppConfig| {
+            validate_region_filter_regexes("jp", &config.regions["jp"])
+                .and_then(|()| validate_raw_bundle_sharing(&config.regions))
+        };
+        let error = check(&config).unwrap_err().to_string();
+        assert!(error.contains("raw_bundles.platform"), "{error}");
+
+        let jp = config.regions.get_mut("jp").unwrap();
+        jp.provider = RegionProviderConfig::Nuverse {
+            asset_version_url: "https://version/{platform}".to_string(),
+            app_version: String::new(),
+            asset_info_url_template: "https://info/{platform}{asset_version}".to_string(),
+            asset_bundle_url_template: "https://bundle/{bundle_path}".to_string(),
+            required_cookies: false,
+            cookie_bootstrap_url: None,
+        };
+        check(&config).unwrap();
+
+        // Files of different platforms cannot be shared.
+        config.regions.get_mut("en").unwrap().platform = GamePlatform::Ios;
+        let error = check(&config).unwrap_err().to_string();
+        assert!(error.contains("same platform"), "{error}");
     }
 
     #[test]

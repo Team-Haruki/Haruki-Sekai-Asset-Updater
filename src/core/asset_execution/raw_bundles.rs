@@ -16,7 +16,9 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 
 use super::model::{AssetExecutionContext, BundleFetch, DownloadTask};
-use crate::core::config::{AppConfig, RawBundleExportConfig, RegionConfig, RegionProviderConfig};
+use crate::core::config::{
+    AppConfig, GamePlatform, RawBundleExportConfig, RegionConfig, RegionProviderConfig,
+};
 use crate::core::download_records::{load_record, save_record};
 use crate::core::errors::AssetExecutionError;
 use crate::core::models::AssetUpdateMode;
@@ -86,6 +88,8 @@ pub(super) struct RawBundleLedger {
     witnesses: Mutex<Vec<DownloadTask>>,
     /// Selected bundles that are not on disk because the CDN does not have them.
     missing: Mutex<BTreeSet<String>>,
+    /// Why nothing was planned, to be reported once the payload export is done.
+    failure: Mutex<Option<AssetExecutionError>>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -106,6 +110,7 @@ impl RawBundleLedger {
             outstanding: AtomicUsize::new(usize::MAX),
             witnesses: Mutex::default(),
             missing: Mutex::default(),
+            failure: Mutex::default(),
         })
     }
 
@@ -129,8 +134,12 @@ impl RawBundleLedger {
 
 /// The ledger's file: next to the region's download record and named after it,
 /// so regions that keep their records in one directory do not share a ledger.
-fn ledger_path(download_record_file: &str) -> PathBuf {
-    Path::new(download_record_file).with_extension("raw_bundles.json")
+/// Neither do two platforms, whose files are never interchangeable.
+fn ledger_path(download_record_file: &str, platform: GamePlatform) -> PathBuf {
+    Path::new(download_record_file).with_extension(match platform {
+        GamePlatform::Ios => "raw_bundles.json",
+        GamePlatform::Android => "raw_bundles.android.json",
+    })
 }
 
 /// What two regions' catalogue rows must agree on to be the same content. Their
@@ -180,7 +189,8 @@ impl AssetExecutionContext {
     pub(super) fn load_raw_bundle_ledger(&mut self) -> Result<(), AssetExecutionError> {
         self.raw_bundle_ledger = match &self.region.export.raw_bundles {
             Some(_) => {
-                let path = ledger_path(&self.download_record_file);
+                let platform = self.region.raw_bundle_platform();
+                let path = ledger_path(&self.download_record_file, platform);
                 Some(Arc::new(RawBundleLedger::load(path)?))
             }
             None => None,
@@ -208,6 +218,10 @@ impl AssetExecutionContext {
     /// catalogue they belong to.
     pub(super) async fn finish_raw_bundles(&self) -> Result<(), AssetExecutionError> {
         self.save_raw_bundle_ledger().await?;
+        let failure = self.raw_bundle_ledger.as_ref();
+        if let Some(error) = failure.and_then(|ledger| lock(&ledger.failure).take()) {
+            return Err(error);
+        }
         let context = self.clone();
         blocking(move || context.publish_raw_catalog()).await
     }
@@ -246,11 +260,68 @@ impl AssetExecutionContext {
         selected
     }
 
+    /// Adds the raw bundle export to the tasks. Returns the context for the tasks
+    /// that only it wants, and for [`Self::finish_raw_bundles`]: this one, unless
+    /// the export is of another platform.
+    pub(super) async fn plan_raw_bundles(
+        &self,
+        app_config: &AppConfig,
+        mut tasks: Vec<DownloadTask>,
+        info: &Arc<AssetBundleInfo>,
+        cancel_flag: &Option<Arc<AtomicBool>>,
+    ) -> Result<(Arc<Self>, Vec<DownloadTask>), AssetExecutionError> {
+        let ledger = self.raw_bundle_ledger.as_ref();
+        let platform = self.region.raw_bundle_platform();
+        let Some(ledger) = ledger.filter(|_| platform != self.platform) else {
+            let tasks = self
+                .add_raw_bundle_tasks(app_config, tasks, info, cancel_flag)
+                .await?;
+            return Ok((Arc::new(self.clone()), tasks));
+        };
+        match self.for_platform(app_config, platform).await {
+            Ok((context, info)) => {
+                let raw_tasks = context
+                    .add_raw_bundle_tasks(app_config, Vec::new(), &info, cancel_flag)
+                    .await?;
+                tasks.extend(raw_tasks);
+                Ok((Arc::new(context), tasks))
+            }
+            // The platforms are not updated at the same moment. One that is behind
+            // must not hold back the payload export of the other.
+            Err(error) => {
+                tracing::warn!(
+                    region = %self.region_name,
+                    platform = platform.as_str(),
+                    error = %error,
+                    "the catalogue of the raw bundles could not be fetched; skipping them"
+                );
+                *lock(&ledger.failure) = Some(error);
+                Ok((Arc::new(self.clone()), tasks))
+            }
+        }
+    }
+
+    /// This run on another platform's release, with that release's catalogue.
+    async fn for_platform(
+        &self,
+        app_config: &AppConfig,
+        platform: GamePlatform,
+    ) -> Result<(Self, Arc<AssetBundleInfo>), AssetExecutionError> {
+        let mut context = Self {
+            client: Self::client_for(app_config, &self.region, platform)?,
+            platform,
+            ..self.clone()
+        };
+        context.fetch_runtime_cookies_if_required().await?;
+        let info = context.fetch_asset_bundle_info().await?;
+        Ok((context, Arc::new(info)))
+    }
+
     /// Links what another region already has, checks the rest against the CDN
     /// when the release is new, then marks the tasks whose raw bundle is
     /// due and appends one for every other due bundle, so a bundle both exports
     /// want is downloaded once.
-    pub(super) async fn add_raw_bundle_tasks(
+    async fn add_raw_bundle_tasks(
         &self,
         app_config: &AppConfig,
         mut tasks: Vec<DownloadTask>,
@@ -419,7 +490,7 @@ impl AssetExecutionContext {
             shared.push(SharedRegion {
                 name: name.clone(),
                 root: raw_bundle_root(name, region)?,
-                entries: load_record(&ledger_path(record))?,
+                entries: load_record(&ledger_path(record, self.platform))?,
             });
         }
         Ok(shared)
@@ -662,6 +733,7 @@ impl AssetExecutionContext {
     /// Whether the run has to keep the catalogue's bytes for publishing.
     pub(super) fn publishes_raw_catalog(&self) -> bool {
         self.raw_bundle_ledger.is_some()
+            && self.platform == self.region.raw_bundle_platform()
             && self
                 .region
                 .export
@@ -906,7 +978,7 @@ mod tests {
     use axum::routing::get;
     use tempfile::{tempdir, TempDir};
 
-    use super::super::test_support::{encrypt_asset_info, test_region};
+    use super::super::test_support::{encrypt_asset_info, test_region, text_asset_unity_fs_bundle};
     use crate::core::config::SupersededBundles;
     use crate::core::models::{AssetUpdateRequest, ExecutionSummary};
     use crate::core::pipeline::prepare_asset_run;
@@ -965,7 +1037,7 @@ mod tests {
     }
 
     /// A provider for every region, whose bundles a test can replace, and the
-    /// updater's files.
+    /// updater's files. A region with a platform is another one, `tw-android`.
     struct Setup {
         cdn: Arc<Mutex<CdnState>>,
         files: TempDir,
@@ -978,8 +1050,11 @@ mod tests {
         UrlPath((region, kind, path)): UrlPath<(String, String, String)>,
     ) -> axum::response::Response {
         let mut cdn = lock(&cdn);
-        let bundles = &cdn.bundles[&region];
+        let Some(bundles) = cdn.bundles.get(&region) else {
+            return StatusCode::NOT_FOUND.into_response();
+        };
         match kind.as_str() {
+            "version" if region.ends_with("-android") => "26".into_response(),
             "version" => "28".into_response(),
             "info" => encrypt_asset_info(&catalogue(bundles)).into_response(),
             _ => {
@@ -988,7 +1063,7 @@ mod tests {
                 if let Some(status) = bundle.status {
                     return status.into_response();
                 }
-                let etag = format!("\"{}\"", String::from_utf8_lossy(&bundle.body));
+                let etag = format!("\"{}\"", bundle.body.escape_ascii());
                 ([(header::ETAG, etag)], bundle.body).into_response()
             }
         }
@@ -1697,15 +1772,135 @@ mod tests {
         assert!(!setup.path("jp.raw_bundles.json").exists());
     }
 
-    #[test]
-    fn regions_sharing_a_record_directory_have_their_own_ledgers() {
+    /// Both regions export iOS payloads and Android raw bundles.
+    async fn android_setup() -> Setup {
+        let mut setup = Setup::new().await;
+        for (name, region) in &mut setup.config.regions {
+            let templates = match &mut region.provider {
+                RegionProviderConfig::ColorfulPalette {
+                    asset_info_url_template,
+                    asset_bundle_url_template,
+                    ..
+                } => vec![asset_info_url_template, asset_bundle_url_template],
+                RegionProviderConfig::Nuverse {
+                    asset_version_url,
+                    asset_info_url_template,
+                    asset_bundle_url_template,
+                    ..
+                } => vec![
+                    asset_version_url,
+                    asset_info_url_template,
+                    asset_bundle_url_template,
+                ],
+            };
+            for template in templates {
+                *template =
+                    template.replace(&format!("/{name}/"), &format!("/{name}-{{platform}}/"));
+            }
+            region.export.raw_bundles.as_mut().unwrap().platform = Some(GamePlatform::Android);
+        }
+        setup.config.validate().unwrap();
+        setup
+    }
+
+    #[tokio::test]
+    async fn raw_bundles_can_come_from_another_platform_than_the_payloads() {
+        let mut setup = android_setup().await;
+        let jp = setup.config.regions.get_mut("jp").unwrap();
+        jp.filters.start_app = vec!["^start/".to_string()];
+        // Raw bundles stay out of it: its entries are the payload export's.
+        setup.config.execution.asset_bundle_cache_dir =
+            Some(setup.path("cache").to_string_lossy().into());
+        let text = Bundle {
+            body: text_asset_unity_fs_bundle("text", b"payload"),
+            ..bundle(1, "")
+        };
+        setup.serve(
+            "jp-ios",
+            &[("start/a", text), ("music/a", bundle(2, "ios"))],
+        );
+        setup.serve(
+            "jp-android",
+            &[
+                ("start/a", bundle(3, "android")),
+                ("music/a", bundle(4, "music")),
+            ],
+        );
+        setup.serve("tw-ios", &[("music/a", bundle(5, "tw ios"))]);
+        setup.serve("tw-android", &[("music/a", bundle(4, "music"))]);
+
+        let (summary, requests) = setup.update("jp", "1").await;
+
+        let android = ["GET jp-android music/a", "GET jp-android start/a"];
+        assert_eq!(requests, [&android[..], &["GET jp-ios start/a"]].concat());
+        assert_eq!(summary.failed_downloads, 0);
+        assert_eq!(summary.updated_record_entries, 1);
+        assert_eq!(setup.read("jp/bundles/start/a.bundle"), "android");
+        assert!(setup.read("jp.json").contains("hash-1"));
+        assert_eq!(setup.published("jp").in_scope, 2);
+        let bytes = std::fs::read(setup.path("jp/catalogs/1.msgpack")).unwrap();
+        let catalogue = sekai_asset_pipeline::decode_asset_bundle_info(&bytes).unwrap();
+        assert_eq!(catalogue.bundles["start/a"].crc, 3);
+        assert!(setup.path("cache/jp/start/a").exists());
+        assert!(!setup.path("cache/jp/music").exists());
+        assert_eq!(setup.update("jp", "1").await.1, [""; 0]);
+
+        // The release is the one that this platform's CDN is at.
+        assert_eq!(setup.update("tw", "").await.1, [""; 0]);
+        assert_eq!(setup.published("tw").asset_version, "6.4.0-r26");
         assert_eq!(
-            ledger_path("/records/jp.json"),
+            setup.inode("tw/bundles/music/a.bundle"),
+            setup.inode("jp/bundles/music/a.bundle")
+        );
+
+        std::fs::remove_file(setup.path("jp/bundles/music/a.bundle")).unwrap();
+        let summary = setup
+            .context("jp", "1", AssetUpdateMode::PrefetchRawBundles)
+            .prefetch_asset_bundles(&setup.config, None, None)
+            .await
+            .unwrap();
+        assert_eq!(summary.failed_downloads, 0);
+        assert_eq!(setup.read("jp/bundles/music/a.bundle"), "music");
+    }
+
+    #[tokio::test]
+    async fn a_platform_that_is_behind_does_not_hold_the_payload_export_back() {
+        let mut setup = android_setup().await;
+        let jp = setup.config.regions.get_mut("jp").unwrap();
+        jp.filters.start_app = vec!["^start/".to_string()];
+        let text = Bundle {
+            body: text_asset_unity_fs_bundle("text", b"payload"),
+            ..bundle(1, "")
+        };
+        setup.serve("jp-ios", &[("start/a", text)]);
+
+        // Also with nothing left to do for the payload export.
+        for requests in [&["GET jp-ios start/a"][..], &[]] {
+            let update = setup.context("jp", "1", AssetUpdateMode::Update);
+            let result = update.execute(&setup.config, None, None).await;
+            assert!(
+                matches!(result, Err(AssetExecutionError::AssetClient(_))),
+                "{result:?}"
+            );
+            assert_eq!(setup.requests(), requests);
+            assert!(setup.read("jp.json").contains("start/a"));
+            assert!(!setup.path("jp/current.json").exists());
+        }
+
+        setup.serve("jp-android", &[("start/a", bundle(3, "android"))]);
+        setup.update("jp", "1").await;
+        assert_eq!(setup.published("jp").asset_version, "1");
+    }
+
+    #[test]
+    fn regions_and_platforms_have_their_own_ledgers() {
+        assert_eq!(
+            ledger_path("/records/jp.json", GamePlatform::Ios),
             Path::new("/records/jp.raw_bundles.json")
         );
-        assert_ne!(
-            ledger_path("/records/jp.json"),
-            ledger_path("/records/en.json")
+        assert_eq!(
+            ledger_path("/records/en.json", GamePlatform::Android),
+            Path::new("/records/en.raw_bundles.android.json")
         );
     }
 }

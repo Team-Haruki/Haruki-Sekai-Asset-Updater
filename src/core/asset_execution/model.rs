@@ -8,7 +8,7 @@ use std::time::Instant;
 use tokio::sync::OwnedSemaphorePermit;
 
 use super::raw_bundles::RawBundleLedger;
-use crate::core::config::RegionConfig;
+use crate::core::config::{GamePlatform, RegionConfig};
 use crate::core::models::AssetUpdateRequest;
 use sekai_asset_pipeline::{ResolvedBundle, ResolvedRelease, UnityAssetBundlePayloadExport};
 
@@ -71,6 +71,8 @@ pub struct AssetExecutionContext {
     pub(super) client: sekai_asset_client::SekaiAssetClient,
     pub(super) region_name: String,
     pub(super) region: RegionConfig,
+    /// Whose bundles `client` downloads.
+    pub(super) platform: GamePlatform,
     pub(super) request: AssetUpdateRequest,
     pub(super) resolved_release: Option<ResolvedRelease>,
     /// Resolved when the run was prepared, so execution cannot disagree with
