@@ -129,6 +129,7 @@ costume_master:
 regions:
   jp:
     enabled: false
+    platform: ios # ios | android; replaces {platform} in the provider's URL templates
     provider:
       kind: colorful_palette
       asset_info_url_template: ""
@@ -182,6 +183,7 @@ regions:
       # What they depend on is always added, `filters` do not apply, and an unchanged bundle is not fetched
       # again. The patterns below cover what the 3D players request. Sizes are for jp 7.2.0; keep the groups you need.
       # raw_bundles:
+      #   platform: ios # ios | android; default: the region's. Another one needs {platform} in the URL templates
       #   output_dir: "./Data/raw-bundles/jp/ios/bundles" # default: <asset_save_dir>/AssetBundles
       #   catalog_dir: "./Data/raw-bundles/jp/ios" # current.json and catalogs/; omit to publish neither
       #   include: # empty = every bundle
@@ -230,11 +232,12 @@ regions:
 
   cn:
     enabled: false
+    platform: ios
     provider:
       kind: nuverse
-      asset_version_url: "https://lf3-mkcncdn-tos.dailygn.com/obj/rt-game-lf/gdl_app_5236/Mainland/{app_version}/Release/cn_online/ios/version"
+      asset_version_url: "https://lf3-mkcncdn-tos.dailygn.com/obj/rt-game-lf/gdl_app_5236/Mainland/{app_version}/Release/cn_online/{platform}/version"
       app_version: "5.2.0"
-      asset_info_url_template: "https://lf3-mkcncdn-tos.dailygn.com/obj/sf-game-lf/gdl_app_5236/AssetBundle/{app_version}/Release/cn_online/ios{asset_version}/AssetBundleInfoNew.json"
+      asset_info_url_template: "https://lf3-mkcncdn-tos.dailygn.com/obj/sf-game-lf/gdl_app_5236/AssetBundle/{app_version}/Release/cn_online/{platform}{asset_version}/AssetBundleInfoNew.json"
       asset_bundle_url_template: "https://lf3-mkcncdn-tos.dailygn.com/obj/sf-game-lf/gdl_app_5236/AssetBundle/{app_version}/Release/cn_online/{bundle_path}"
       required_cookies: false
     crypto:

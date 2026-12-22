@@ -381,7 +381,7 @@ pub async fn probe_app_version(
         required_cookies,
         cookie_bootstrap_url,
         ..
-    } = &region.provider
+    } = &region.provider_for(region.platform)
     else {
         return Err(ProbeError::other(
             "only nuverse regions have an app version",

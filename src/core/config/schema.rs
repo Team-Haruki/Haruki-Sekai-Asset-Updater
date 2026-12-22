@@ -705,10 +705,31 @@ pub struct ChartHashConfig {
     pub signing_program: Option<String>,
 }
 
+/// The game client whose bundles are downloaded.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GamePlatform {
+    #[default]
+    Ios,
+    Android,
+}
+
+impl GamePlatform {
+    /// The name the providers use in their URLs.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Ios => "ios",
+            Self::Android => "android",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct RegionConfig {
     pub enabled: bool,
+    /// Replaces `{platform}` in the provider's URL templates.
+    pub platform: GamePlatform,
     pub provider: RegionProviderConfig,
     pub crypto: CryptoConfig,
     pub runtime: RegionRuntimeConfig,
@@ -717,6 +738,45 @@ pub struct RegionConfig {
     pub export: RegionExportConfig,
     pub upload: RegionUploadConfig,
 }
+
+impl RegionConfig {
+    /// The platform whose bundles the raw bundle export writes.
+    pub fn raw_bundle_platform(&self) -> GamePlatform {
+        self.export
+            .raw_bundles
+            .as_ref()
+            .and_then(|raw_bundles| raw_bundles.platform)
+            .unwrap_or(self.platform)
+    }
+
+    /// The provider with `{platform}` filled in.
+    pub fn provider_for(&self, platform: GamePlatform) -> RegionProviderConfig {
+        let mut provider = self.provider.clone();
+        let templates = match &mut provider {
+            RegionProviderConfig::ColorfulPalette {
+                asset_info_url_template,
+                asset_bundle_url_template,
+                ..
+            } => vec![asset_info_url_template, asset_bundle_url_template],
+            RegionProviderConfig::Nuverse {
+                asset_version_url,
+                asset_info_url_template,
+                asset_bundle_url_template,
+                ..
+            } => vec![
+                asset_version_url,
+                asset_info_url_template,
+                asset_bundle_url_template,
+            ],
+        };
+        for template in templates {
+            *template = template.replace(PLATFORM_PLACEHOLDER, platform.as_str());
+        }
+        provider
+    }
+}
+
+const PLATFORM_PLACEHOLDER: &str = "{platform}";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -741,6 +801,28 @@ pub enum RegionProviderConfig {
         #[serde(default)]
         cookie_bootstrap_url: Option<String>,
     },
+}
+
+impl RegionProviderConfig {
+    /// Whether the URLs can be those of either platform. A Nuverse bundle URL need
+    /// not name it: the catalogue supplies that part of the path.
+    pub(super) fn has_platform_placeholder(&self) -> bool {
+        let templates = match self {
+            Self::ColorfulPalette {
+                asset_info_url_template,
+                asset_bundle_url_template,
+                ..
+            } => [asset_info_url_template, asset_bundle_url_template],
+            Self::Nuverse {
+                asset_version_url,
+                asset_info_url_template,
+                ..
+            } => [asset_version_url, asset_info_url_template],
+        };
+        templates
+            .iter()
+            .all(|template| template.contains(PLATFORM_PLACEHOLDER))
+    }
 }
 
 impl Default for RegionProviderConfig {
@@ -839,6 +921,8 @@ impl Default for RegionExportConfig {
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct RawBundleExportConfig {
+    /// Export this platform's bundles instead of the region's `platform`.
+    pub platform: Option<GamePlatform>,
     pub output_dir: Option<String>,
     pub include: Vec<String>,
     pub exclude: Vec<String>,

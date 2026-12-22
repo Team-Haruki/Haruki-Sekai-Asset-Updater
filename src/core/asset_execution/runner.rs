@@ -15,7 +15,7 @@ use super::model::{
 };
 use super::progress::ExecutionProgressUpdate;
 use crate::core::config::{
-    pipeline_options, AppConfig, AssetHttpVersion, RegionConfig, RegionProviderConfig,
+    pipeline_options, AppConfig, AssetHttpVersion, GamePlatform, RegionConfig, RegionProviderConfig,
 };
 use crate::core::download_records::{load_download_record, save_download_record, DownloadRecord};
 use crate::core::errors::AssetExecutionError;
@@ -122,7 +122,34 @@ impl AssetExecutionContext {
         request: &AssetUpdateRequest,
     ) -> Result<Self, AssetExecutionError> {
         let region = &prepared.region;
-        let endpoint = match &region.provider {
+        let resolved_release =
+            request
+                .asset_version
+                .as_ref()
+                .map(|asset_version| ResolvedRelease {
+                    asset_version: asset_version.clone(),
+                    asset_hash: request.asset_hash.clone().unwrap_or_default(),
+                });
+
+        Ok(Self {
+            client: Self::client_for(app_config, region, region.platform)?,
+            region_name: prepared.region_name.clone(),
+            region: region.clone(),
+            platform: region.platform,
+            request: request.clone(),
+            resolved_release,
+            download_record_file: prepared.download_record_file.clone(),
+            raw_bundle_ledger: None,
+            raw_catalog: None,
+        })
+    }
+
+    pub(super) fn client_for(
+        app_config: &AppConfig,
+        region: &RegionConfig,
+        platform: GamePlatform,
+    ) -> Result<SekaiAssetClient, AssetExecutionError> {
+        let endpoint = match &region.provider_for(platform) {
             RegionProviderConfig::ColorfulPalette {
                 asset_info_url_template,
                 asset_bundle_url_template,
@@ -159,25 +186,7 @@ impl AssetExecutionContext {
             initial_backoff: Duration::from_millis(app_config.execution.retry.initial_backoff_ms),
             max_backoff: Duration::from_millis(app_config.execution.retry.max_backoff_ms),
         };
-        let resolved_release =
-            request
-                .asset_version
-                .as_ref()
-                .map(|asset_version| ResolvedRelease {
-                    asset_version: asset_version.clone(),
-                    asset_hash: request.asset_hash.clone().unwrap_or_default(),
-                });
-
-        Ok(Self {
-            client: SekaiAssetClient::new(client_config)?,
-            region_name: prepared.region_name.clone(),
-            region: region.clone(),
-            request: request.clone(),
-            resolved_release,
-            download_record_file: prepared.download_record_file.clone(),
-            raw_bundle_ledger: None,
-            raw_catalog: None,
-        })
+        Ok(SekaiAssetClient::new(client_config)?)
     }
 
     pub async fn execute(
@@ -212,8 +221,8 @@ impl AssetExecutionContext {
             },
         );
         let tasks = self.build_download_tasks(&info, &downloaded_assets);
-        let tasks = self
-            .add_raw_bundle_tasks(app_config, tasks, &info, &cancel_flag)
+        let (raw_context, tasks) = self
+            .plan_raw_bundles(app_config, tasks, &info, &cancel_flag)
             .await?;
         let discovered_bundles = info.bundles.len();
         let queued_downloads = tasks.len();
@@ -230,7 +239,7 @@ impl AssetExecutionContext {
                 discovered = discovered_bundles,
                 "no new assets to download"
             );
-            self.finish_raw_bundles().await?;
+            let raw_bundles = raw_context.finish_raw_bundles().await;
             crate::core::asset_index::publish_after_update(
                 app_config,
                 &self.region_name,
@@ -239,6 +248,7 @@ impl AssetExecutionContext {
                 &cancel_flag,
             )
             .await?;
+            raw_bundles?;
             return Ok(ExecutionSummary {
                 discovered_bundles,
                 queued_downloads: 0,
@@ -306,7 +316,11 @@ impl AssetExecutionContext {
         );
 
         let spawn_bundle_task = |joins: &mut JoinSet<_>, task: DownloadTask| {
-            let ctx = execution_context.clone();
+            let ctx = if task.export_payloads {
+                execution_context.clone()
+            } else {
+                raw_context.clone()
+            };
             let semaphore = semaphore.clone();
             let memory_limiter = memory_limiter.clone();
             let post_process_backlog_semaphore = post_process_backlog_semaphore.clone();
@@ -614,7 +628,7 @@ impl AssetExecutionContext {
         // its export/upload side effects, so dropping them here would force a redundant re-run.
         // A raw export that cannot be published fails the job, but only after the payload
         // export has been recorded and followed up.
-        let raw_bundles = self.finish_raw_bundles().await;
+        let raw_bundles = raw_context.finish_raw_bundles().await;
         Self::save_download_record_on_blocking_thread(record_path.clone(), &mut downloaded_assets)
             .await?;
         Self::send_progress(
