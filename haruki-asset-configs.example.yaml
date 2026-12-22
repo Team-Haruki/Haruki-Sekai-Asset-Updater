@@ -214,7 +214,7 @@ regions:
       #     - "^shader/live$"
       #   # In another region: hard-link what these regions already have instead of storing it again.
       #   # share_with: ["jp"] # same content; in order of preference, on the same filesystem and platform
-      #   # share_by_name: # also where the regions' builds differ, so not for localized bundles
+      #   # share_by_name: # from the first of them, also where the builds differ; not for localized bundles
       #   #   - "^live_pv/model/character(v2)?/"
       #   #   - "^character/motion/costume_setting/"
       #   #   - "^model3d/motion/"

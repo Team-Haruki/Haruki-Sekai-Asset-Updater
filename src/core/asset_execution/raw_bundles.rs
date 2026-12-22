@@ -342,7 +342,8 @@ impl AssetExecutionContext {
             let by_name = matches_any(&share_by_name, name);
             let source = shared.iter().find_map(|region| {
                 let entry = region.entries.get(name)?;
-                (by_name || entry.content == content).then_some((region, entry))
+                let any_build = by_name && raw_bundles.share_with.first() == Some(&region.name);
+                (any_build || entry.content == content).then_some((region, entry))
             });
             if let Some((region, theirs)) = source {
                 let wanted = RawBundleEntry {
@@ -1240,6 +1241,41 @@ mod tests {
         assert_eq!(setup.update("tw", "").await.1, [""; 0]);
         let files = std::fs::read_dir(setup.path("tw/bundles/music")).unwrap();
         assert_eq!(files.count(), 1);
+    }
+
+    #[tokio::test]
+    async fn only_the_first_region_shares_by_name() {
+        let mut setup = Setup::new().await;
+        setup.serve(
+            "jp",
+            &[
+                ("body/a", bundle(1, "jp body")),
+                ("body/b", bundle(2, "same")),
+            ],
+        );
+        setup.serve(
+            "tw",
+            &[
+                ("body/a", bundle(10, "tw body")),
+                ("body/b", bundle(2, "same")),
+            ],
+        );
+        setup.update("jp", "1").await;
+        assert_eq!(setup.update("tw", "").await.1, [""; 0]);
+
+        // Behind another region, jp's build is no replacement for tw's own.
+        let tw = setup.config.regions.get_mut("tw").unwrap();
+        tw.export.raw_bundles.as_mut().unwrap().share_with = ["kr", "jp"].map(String::from).into();
+        let (_, requests) = setup.update("tw", "").await;
+
+        assert_eq!(requests, ["GET tw body/a"]);
+        assert_eq!(setup.read("tw/bundles/body/a.bundle"), "tw body");
+        assert_eq!(setup.read("jp/bundles/body/a.bundle"), "jp body");
+        let shared = "bundles/body/b.bundle";
+        assert_eq!(
+            setup.inode(&format!("tw/{shared}")),
+            setup.inode(&format!("jp/{shared}"))
+        );
     }
 
     #[tokio::test]
