@@ -5,7 +5,7 @@
 //! ledger, so a bundle that only this export wants never enters the record of
 //! the payload export, and the other way round.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -21,6 +21,7 @@ use crate::core::download_records::{load_record, save_record};
 use crate::core::errors::AssetExecutionError;
 use crate::core::models::AssetUpdateMode;
 use crate::core::regions::{compile_patterns, matches_any};
+use sekai_asset_client::ClientError;
 use sekai_asset_pipeline::{AssetBundleDetail, AssetBundleInfo, ResolvedRelease};
 
 /// The ledger of a full export is several megabytes, so a run saves it by the
@@ -79,6 +80,11 @@ pub(super) struct RawBundleLedger {
     /// written. The catalogue is published only when none are.
     selected: AtomicUsize,
     outstanding: AtomicUsize,
+    /// A bundle the CDN serves, to tell one it does not have from a client it
+    /// refuses.
+    served: Mutex<Option<DownloadTask>>,
+    /// Selected bundles that this run found missing from the CDN.
+    missing: Mutex<BTreeSet<String>>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -97,6 +103,8 @@ impl RawBundleLedger {
             selected: AtomicUsize::new(0),
             // Not zero, so a run that stops before it has planned publishes nothing.
             outstanding: AtomicUsize::new(usize::MAX),
+            served: Mutex::default(),
+            missing: Mutex::default(),
         })
     }
 
@@ -276,6 +284,15 @@ impl AssetExecutionContext {
         );
         self.save_raw_bundle_ledger().await?;
         ledger.outstanding.store(due.len(), Ordering::Release);
+        let served = lock(&ledger.entries)
+            .iter()
+            .find(|(name, entry)| {
+                entry.shared_from.is_none()
+                    && info.bundles.contains_key(*name)
+                    && !due.contains(*name)
+            })
+            .map(|(name, _)| self.raw_bundle_task(name, info));
+        *lock(&ledger.served) = served;
 
         for task in &mut tasks {
             if due.remove(&task.bundle_path) {
@@ -534,8 +551,74 @@ impl AssetExecutionContext {
                 shared_from: None,
             },
         );
+        *lock(&ledger.served) = Some(task.clone());
         ledger.outstanding.fetch_sub(1, Ordering::AcqRel);
         Ok(())
+    }
+
+    /// Settles a failed download. A catalogue can name a bundle that was never
+    /// uploaded; waiting for it would hold the catalogue back for good.
+    pub(super) async fn settle_failed_raw_bundle(
+        &self,
+        task: &DownloadTask,
+        error: AssetExecutionError,
+    ) -> Result<(), AssetExecutionError> {
+        let Some(ledger) = &self.raw_bundle_ledger else {
+            return Err(error);
+        };
+        if !self.is_missing_from_cdn(ledger, task, &error).await? {
+            return Err(error);
+        }
+        tracing::warn!(
+            region = %self.region_name,
+            bundle = %task.bundle_path,
+            "the catalogue names a raw bundle that the CDN does not have"
+        );
+        lock(&ledger.missing).insert(task.bundle_path.clone());
+        ledger.outstanding.fetch_sub(1, Ordering::AcqRel);
+        if task.export_payloads {
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    async fn is_missing_from_cdn(
+        &self,
+        ledger: &RawBundleLedger,
+        task: &DownloadTask,
+        error: &AssetExecutionError,
+    ) -> Result<bool, AssetExecutionError> {
+        // Storage that may not be listed answers 403 for a missing object, which
+        // is also the answer to expired credentials.
+        let refused = |error: &ClientError| {
+            matches!(
+                error,
+                ClientError::HttpStatus {
+                    status: 403 | 404,
+                    ..
+                }
+            )
+        };
+        if task.raw_content.is_none()
+            || !matches!(error, AssetExecutionError::AssetClient(error) if refused(error))
+        {
+            return Ok(false);
+        }
+        let Some(served) = lock(&ledger.served).clone() else {
+            return Ok(false);
+        };
+        // In this order: a client that is still served afterwards was not the
+        // reason for the refusal before.
+        let again = self
+            .client
+            .fetch_bundle_etag(&self.bundle_request(task)?)
+            .await;
+        Ok(again.is_err_and(|error| refused(&error))
+            && self
+                .client
+                .fetch_bundle_etag(&self.bundle_request(&served)?)
+                .await
+                .is_ok())
     }
 
     fn resolved_release(&self) -> Result<&ResolvedRelease, AssetExecutionError> {
@@ -627,6 +710,7 @@ impl AssetExecutionContext {
                 catalog: catalog.clone(),
                 previous_catalog,
                 in_scope: ledger.selected.load(Ordering::Acquire),
+                missing: lock(&ledger.missing).iter().cloned().collect(),
                 finished_at: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
             },
         )?;
@@ -639,7 +723,8 @@ impl AssetExecutionContext {
     }
 }
 
-/// `current.json`: names the catalogue whose bundles are all on disk.
+/// `current.json`: names the catalogue whose bundles are all on disk, except
+/// the `missing` ones, which the CDN does not have either.
 #[derive(Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 struct PublishedCatalog {
@@ -654,6 +739,8 @@ struct PublishedCatalog {
     #[serde(skip_serializing_if = "Option::is_none")]
     previous_catalog: Option<String>,
     in_scope: usize,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    missing: Vec<String>,
     finished_at: String,
 }
 
@@ -737,8 +824,8 @@ mod tests {
         crc: u64,
         body: Vec<u8>,
         dependencies: Vec<String>,
-        /// Listed, but answered with a 404.
-        broken: bool,
+        /// Listed, but answered with this status.
+        status: Option<StatusCode>,
     }
 
     fn bundle(crc: u64, body: &str) -> Bundle {
@@ -804,8 +891,8 @@ mod tests {
             _ => {
                 let bundle = bundles[&path].clone();
                 cdn.requests.push(format!("{method} {region} {path}"));
-                if bundle.broken {
-                    return StatusCode::NOT_FOUND.into_response();
+                if let Some(status) = bundle.status {
+                    return status.into_response();
                 }
                 let etag = format!("\"{}\"", String::from_utf8_lossy(&bundle.body));
                 ([(header::ETAG, etag)], bundle.body).into_response()
@@ -1120,7 +1207,7 @@ mod tests {
 
         // A bundle that cannot be checked counts as a failure and keeps its file.
         let broken = Bundle {
-            broken: true,
+            status: Some(StatusCode::INTERNAL_SERVER_ERROR),
             ..bundle(1, "ONE")
         };
         setup.serve("jp", &[("a", broken), ("b", bundle(2, "TWO"))]);
@@ -1144,7 +1231,7 @@ mod tests {
         assert!(catalogue.bundles.contains_key("a"));
 
         let broken = Bundle {
-            broken: true,
+            status: Some(StatusCode::INTERNAL_SERVER_ERROR),
             ..bundle(2, "two")
         };
         setup.serve("jp", &[("a", bundle(1, "one")), ("b", broken)]);
@@ -1182,6 +1269,81 @@ mod tests {
         *app_version = "6.5.0".to_string();
         assert_eq!(setup.update("tw", "").await.1, ["HEAD tw a"]);
         assert_eq!(setup.published("tw").asset_version, "6.5.0-r28");
+    }
+
+    #[tokio::test]
+    async fn a_bundle_that_the_cdn_does_not_have_does_not_hold_the_catalogue_back() {
+        let setup = Setup::new().await;
+        let refused = |crc| Bundle {
+            status: Some(StatusCode::FORBIDDEN),
+            ..bundle(crc, "")
+        };
+        setup.serve("jp", &[("a", bundle(1, "one"))]);
+        setup.update("jp", "1").await;
+
+        setup.serve("jp", &[("a", bundle(1, "one")), ("b", refused(2))]);
+        let (summary, requests) = setup.update("jp", "2").await;
+        assert_eq!(summary.failed_downloads, 0);
+        assert_eq!(
+            requests,
+            ["GET jp b", "HEAD jp a", "HEAD jp a", "HEAD jp b"]
+        );
+        let published = setup.published("jp");
+        assert_eq!(published.asset_version, "2");
+        assert_eq!(
+            (published.in_scope, published.missing),
+            (2, vec!["b".into()])
+        );
+
+        // Refused altogether, the client cannot tell what is missing.
+        setup.serve("jp", &[("a", refused(1)), ("b", refused(2))]);
+        assert_eq!(setup.update("jp", "3").await.0.failed_downloads, 2);
+        assert_eq!(setup.published("jp").asset_version, "2");
+        assert_eq!(setup.read("jp/bundles/a.bundle"), "one");
+
+        // Every run asks again, so a late upload is found.
+        setup.serve("jp", &[("a", bundle(1, "one")), ("b", bundle(2, "two"))]);
+        setup.update("jp", "3").await;
+        assert_eq!(setup.read("jp/bundles/b.bundle"), "two");
+        let published = setup.published("jp");
+        assert_eq!(published.asset_version, "3");
+        assert!(published.missing.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_missing_bundle_still_fails_the_payload_export() {
+        let setup = Setup::new().await;
+        let refused = Bundle {
+            status: Some(StatusCode::NOT_FOUND),
+            ..bundle(2, "")
+        };
+        setup.serve("jp", &[("a", bundle(1, "one")), ("b", refused)]);
+        let info = catalogue(&lock(&setup.cdn).bundles["jp"]);
+        let mut context = setup.context("jp", "1", AssetUpdateMode::Update);
+        let not_found = || {
+            AssetExecutionError::AssetClient(ClientError::HttpStatus {
+                url: String::new(),
+                status: 404,
+            })
+        };
+        let task = DownloadTask {
+            export_payloads: true,
+            ..context.raw_bundle_task("b", &info)
+        };
+        let settled = context.settle_failed_raw_bundle(&task, not_found());
+        assert!(settled.await.is_err());
+
+        context.load_raw_bundle_ledger().unwrap();
+        let ledger = context.raw_bundle_ledger.clone().unwrap();
+        // No bundle is known to be served yet.
+        let settled = context.settle_failed_raw_bundle(&task, not_found());
+        assert!(settled.await.is_err());
+        assert!(lock(&ledger.missing).is_empty());
+
+        *lock(&ledger.served) = Some(context.raw_bundle_task("a", &info));
+        let settled = context.settle_failed_raw_bundle(&task, not_found());
+        assert!(settled.await.is_err());
+        assert!(lock(&ledger.missing).contains("b"));
     }
 
     #[tokio::test]
