@@ -369,7 +369,8 @@ more keys say how to read the cells:
 - `__ENUM__` (always there) has `{"<column>": [values]}`: the cells are indexes into
   the values. A `null` cell stays `null`.
 - `__OPTIONAL__` has `{"<column>": true}`: a `null` cell means that the row does not
-  have the field.
+  have the field. A field that is `null` in some rows and missing in others counts as
+  missing in all of them.
 - `__DELTA__` has `{"<column>": true}`: every cell after the first is the difference
   from the one before it. Such a column has only integers that JavaScript represents
   exactly.
@@ -408,16 +409,17 @@ regions:
       images:
         formats: ["png"]
         rules:
-          - pattern: "^startapp/thumbnail/costume/"
+          - pattern: "^(startapp/)?thumbnail/costume/"
             formats: ["png", "webp"]
             webp_quality: 85
-          - pattern: "^startapp/character/member/"
+          - pattern: "^(startapp/)?character/member/"
             formats: ["webp"]
             webp_lossless: true
 ```
 
 - `pattern` is matched against the image's path below the region's directory, with
-  `/` and without the extension. The first rule that matches decides.
+  `/` and without the extension. With `by_category: true` it starts with the
+  category, such as `startapp/`. The first rule that matches decides.
 - `formats` replaces the region's formats; without it they stay.
 - `webp_quality` (1 to 100) makes the WebP file lossy. The alpha channel stays
   lossless, but the colour of fully transparent pixels is not kept. Without it,

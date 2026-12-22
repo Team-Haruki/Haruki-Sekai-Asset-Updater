@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 
 use image::codecs::jpeg::JpegEncoder;
 use image::codecs::png::{CompressionType, FilterType, PngEncoder};
+use image::codecs::webp::WebPEncoder;
 use image::error::{EncodingError, ImageFormatHint};
 use image::{ExtendedColorType, ImageEncoder, ImageError, ImageReader};
 
@@ -277,6 +278,9 @@ pub(super) fn write_encoded_image(
     })
 }
 
+/// The largest width and height libwebp takes, one less than the format allows.
+const LIBWEBP_MAX_SIDE: u32 = 16383;
+
 /// `rgba` holds `width * height` pixels.
 fn encode_webp(
     rgba: &[u8],
@@ -284,6 +288,13 @@ fn encode_webp(
     height: u32,
     encoding: WebpEncoding,
 ) -> Result<Vec<u8>, ImageError> {
+    if width.max(height) > LIBWEBP_MAX_SIDE {
+        // Lossless only, which is better than no file.
+        let mut encoded = Vec::new();
+        let encoder = WebPEncoder::new_lossless(&mut encoded);
+        encoder.encode(rgba, width, height, ExtendedColorType::Rgba8)?;
+        return Ok(encoded);
+    }
     let failed = |message: String| {
         let format = ImageFormatHint::Name("WebP".to_string());
         ImageError::Encoding(EncodingError::new(format, message))

@@ -176,7 +176,7 @@ regions:
       images:
         formats: ["png"] # png | jpg | webp
         # rules: # the first match decides; see "Image rules" in the README
-        #   - pattern: "^startapp/thumbnail/costume/" # path below the region's directory, without extension
+        #   - pattern: "^(startapp/)?thumbnail/costume/" # path below the region's directory, without extension
         #     formats: ["png", "webp"] # default: the region's
         #     webp_quality: 85 # lossy; or webp_lossless: true
       video:

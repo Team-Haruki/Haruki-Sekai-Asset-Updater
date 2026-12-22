@@ -6,7 +6,8 @@
 //!
 //! - `__ENUM__`: `{"<column>": [values]}`; the cells are indexes into the values.
 //! - `__OPTIONAL__`: `{"<column>": true}`; a `null` cell means that the row has
-//!   no such field.
+//!   no such field. A field that is `null` in some rows and missing in others
+//!   counts as missing in all of them.
 //! - `__DELTA__`: `{"<column>": true}`; every cell after the first is the
 //!   difference from the one before it.
 //!
@@ -198,6 +199,12 @@ mod tests {
                 r#""id":[1,2,3,4],"unit":[null,0,0,0],"part":[null,0,0,null],"#,
                 r#""year":[null,null,null,2020]}"#
             )
+        );
+        // The format has one way to write both.
+        let rows = [r#"{"id":1,"year":null}"#, r#"{"id":2}"#];
+        assert_eq!(
+            compact(&rows),
+            r#"{"__ENUM__":{},"__OPTIONAL__":{"year":true},"id":[1,2],"year":[null,null]}"#
         );
     }
 

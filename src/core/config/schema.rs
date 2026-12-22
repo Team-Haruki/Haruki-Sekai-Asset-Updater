@@ -1013,7 +1013,8 @@ pub struct ImageExportConfig {
 #[serde(deny_unknown_fields)]
 pub struct ImageRuleConfig {
     /// Matched against the image's path below the region's directory, without
-    /// its extension: `startapp/thumbnail/costume/body_0001`.
+    /// its extension: `thumbnail/costume/body_0001`, or with `by_category`
+    /// `startapp/thumbnail/costume/body_0001`.
     pub pattern: String,
     /// Instead of the region's formats.
     #[serde(default, skip_serializing_if = "Option::is_none")]

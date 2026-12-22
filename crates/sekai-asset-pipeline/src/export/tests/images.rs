@@ -96,6 +96,22 @@ fn webp_is_lossless_or_smaller() {
         assert!(pixel[3] == 0 || is_close, "{theirs:?} for {pixel:?}");
     }
 
+    // One pixel more than libwebp takes.
+    let wide = image::RgbaImage::from_pixel(16384, 1, image::Rgba([1, 2, 3, 0]));
+    let wide = image::DynamicImage::ImageRgba8(wide);
+    for webp in [WebpEncoding::Lossless, WebpEncoding::Lossy { quality: 85 }] {
+        let backend = ImageBackendConfig {
+            webp,
+            ..Default::default()
+        };
+        let target = std::path::Path::new("wide.webp");
+        let encoded = encode_dynamic_image(&wide, target, ImageOutputFormat::Webp, &backend);
+        // The decoder of the `image` crate reads this width as 0.
+        let decoded = webp::Decoder::new(&encoded.unwrap()).decode().unwrap();
+        assert_eq!((decoded.width(), decoded.height()), (16384, 1));
+        assert_eq!(&*decoded, wide.as_bytes());
+    }
+
     let empty = image::DynamicImage::ImageRgba8(image::RgbaImage::new(0, 0));
     let target = std::path::Path::new("empty.webp");
     let backend = ImageBackendConfig::default();
