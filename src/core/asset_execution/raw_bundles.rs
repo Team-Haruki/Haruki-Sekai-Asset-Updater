@@ -7,7 +7,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
@@ -20,6 +20,7 @@ use crate::core::config::{AppConfig, RawBundleExportConfig, RegionConfig, Region
 use crate::core::download_records::{load_record, save_record};
 use crate::core::errors::AssetExecutionError;
 use crate::core::models::AssetUpdateMode;
+use crate::core::published_files::{gzip_path, publish_file, replace_file, update_current};
 use crate::core::regions::{compile_patterns, matches_any};
 use sekai_asset_client::ClientError;
 use sekai_asset_pipeline::{AssetBundleDetail, AssetBundleInfo, ResolvedRelease};
@@ -241,16 +242,7 @@ impl AssetExecutionContext {
                     && !is_superseded(name)
             })
             .collect();
-        let mut pending: Vec<&str> = selected.iter().copied().collect();
-        while let Some(name) = pending.pop() {
-            for dependency in &info.bundles[name].dependencies {
-                if let Some((dependency, _)) = info.bundles.get_key_value(dependency) {
-                    if selected.insert(dependency) {
-                        pending.push(dependency);
-                    }
-                }
-            }
-        }
+        add_dependencies(info, &mut selected);
         selected
     }
 
@@ -333,6 +325,7 @@ impl AssetExecutionContext {
             return Ok(PendingBundles::default());
         };
         let release = self.release_name()?;
+        self.link_shared_dirs(app_config, raw_bundles);
         let shared = self.load_shared_regions(app_config, raw_bundles)?;
         let share_by_name = compile_patterns(&raw_bundles.share_by_name);
         let verify_all = self.request.mode == AssetUpdateMode::PrefetchRawBundles;
@@ -349,7 +342,10 @@ impl AssetExecutionContext {
             let by_name = matches_any(&share_by_name, name);
             let source = shared.iter().find_map(|region| {
                 let entry = region.entries.get(name)?;
-                (by_name || entry.content == content).then_some((region, entry))
+                let is_same_model = by_name
+                    && raw_bundles.share_with.first() == Some(&region.name)
+                    && is_rebuild(detail.file_size, entry.file.size);
+                (is_same_model || entry.content == content).then_some((region, entry))
             });
             if let Some((region, theirs)) = source {
                 let wanted = RawBundleEntry {
@@ -691,8 +687,6 @@ impl AssetExecutionContext {
             return Ok(());
         }
         let root = Path::new(root);
-        let current_path = root.join("current.json");
-        let previous: PublishedCatalog = load_record(&current_path)?;
         let release = self.resolved_release()?;
         let asset_version = self.release_name()?;
         let app_version = match &self.region.provider {
@@ -711,59 +705,86 @@ impl AssetExecutionContext {
             });
         }
         let catalog = format!("catalogs/{asset_version}.msgpack");
-        replace_file(&root.join(&catalog), |temporary| {
-            std::fs::write(temporary, bytes.as_slice())
-        })?;
-        // One older catalogue stays for clients that read `current.json` just
-        // before it changed.
-        let (previous_catalog, obsolete) = if previous.catalog == catalog {
-            (previous.previous_catalog, None)
-        } else {
-            let last = Some(previous.catalog).filter(|name| !name.is_empty());
-            (last, previous.previous_catalog)
+        publish_file(&root.join(&catalog), bytes)?;
+        let costume_patterns = raw_bundles
+            .map(|raw_bundles| raw_bundles.costume_catalog.as_slice())
+            .filter(|patterns| !patterns.is_empty());
+        let costume_catalog = match costume_patterns {
+            Some(patterns) => {
+                let name = costume_catalog_name(&catalog);
+                publish_file(&root.join(&name), &costume_catalog(bytes, patterns)?)?;
+                Some(name)
+            }
+            None => None,
         };
-        save_record(
-            &current_path,
-            &PublishedCatalog {
-                asset_hash: Some(release.asset_hash.clone()).filter(|hash| !hash.is_empty()),
-                provider_version: app_version.is_some().then(|| release.asset_version.clone()),
-                asset_version,
-                app_version,
-                catalog: catalog.clone(),
-                previous_catalog,
-                in_scope: ledger.selected.load(Ordering::Acquire),
-                missing: lock(&ledger.missing).iter().cloned().collect(),
-                finished_at: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
-            },
-        )?;
-        if let Some(obsolete) = obsolete.filter(|name| *name != catalog) {
-            if is_published_catalog(&obsolete) {
-                let _ = std::fs::remove_file(root.join(obsolete));
+        let previous = update_current(root, |current| {
+            // One older catalogue stays for clients that read `current.json` just
+            // before it changed.
+            if current.catalog != catalog {
+                let last = std::mem::replace(&mut current.catalog, catalog.clone());
+                current.previous_catalog = Some(last).filter(|name| !name.is_empty());
+            }
+            current.asset_hash = Some(release.asset_hash.clone()).filter(|hash| !hash.is_empty());
+            // Of the others, only the costume master sync knows the app version.
+            if let Some(app_version) = app_version {
+                current.app_version = Some(app_version);
+                current.provider_version = Some(release.asset_version.clone());
+            }
+            current.asset_version = asset_version;
+            current.costume_catalog = costume_catalog;
+            current.in_scope = ledger.selected.load(Ordering::Acquire);
+            current.missing = lock(&ledger.missing).iter().cloned().collect();
+            current.finished_at =
+                chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        })?;
+        let obsolete = previous.previous_catalog.filter(|name| {
+            previous.catalog != catalog && *name != catalog && is_published_catalog(name)
+        });
+        if let Some(obsolete) = obsolete {
+            for path in [costume_catalog_name(&obsolete), obsolete].map(|name| root.join(name)) {
+                let _ = std::fs::remove_file(gzip_path(&path));
+                let _ = std::fs::remove_file(path);
             }
         }
         Ok(())
     }
+
+    /// Links the `link_dirs` of the regions this one shares with.
+    fn link_shared_dirs(&self, app_config: &AppConfig, raw_bundles: &RawBundleExportConfig) {
+        let Some(root) = raw_bundles.catalog_dir.as_deref().map(Path::new) else {
+            return;
+        };
+        for name in &raw_bundles.share_with {
+            let Some(source) = app_config
+                .regions
+                .get(name)
+                .and_then(|region| region.export.raw_bundles.as_ref()?.catalog_dir.as_deref())
+            else {
+                continue;
+            };
+            for dir in &raw_bundles.link_dirs {
+                let shared = Path::new(source).join(dir);
+                if !shared.is_dir() {
+                    continue;
+                }
+                if let Err(error) = link_tree(&shared, &root.join(dir)) {
+                    tracing::warn!(
+                        region = %self.region_name,
+                        source = %name,
+                        dir = %dir,
+                        error = %error,
+                        "shared files could not be linked"
+                    );
+                }
+            }
+        }
+    }
 }
 
-/// `current.json`: names the catalogue whose bundles are all on disk, except
-/// the `missing` ones, which the CDN does not have.
-#[derive(Debug, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", default)]
-struct PublishedCatalog {
-    asset_version: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    asset_hash: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    app_version: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    provider_version: Option<String>,
-    catalog: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    previous_catalog: Option<String>,
-    in_scope: usize,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    missing: Vec<String>,
-    finished_at: String,
+/// The costume catalogue that belongs to a published one.
+fn costume_catalog_name(catalog: &str) -> String {
+    let name = catalog.strip_suffix(".msgpack").unwrap_or(catalog);
+    format!("{name}.costume.msgpack")
 }
 
 /// Only a name this module writes is ever deleted, whatever `current.json` says.
@@ -783,35 +804,85 @@ fn copy_raw_bundle(source: &Path, output: &Path) -> Result<FileStamp, AssetExecu
     })
 }
 
-/// Puts what `write` creates at a temporary path into place in one step, so a
-/// reader never sees half a file and links to the old one keep its content.
-fn replace_file(
-    path: &Path,
-    write: impl FnOnce(&Path) -> std::io::Result<()>,
-) -> Result<(), AssetExecutionError> {
-    static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+/// Whether two regions' builds of a bundle differ no more than a rebuild makes
+/// them. A region that changed the model or a texture is further off.
+fn is_rebuild(ours: i64, theirs: u64) -> bool {
+    const MIN_BYTES: u64 = 4096;
+    let ours = u64::try_from(ours).unwrap_or(0);
+    ours.abs_diff(theirs) <= MIN_BYTES.max(ours / 100)
+}
 
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    std::fs::create_dir_all(parent).map_err(|source| AssetExecutionError::CreateRawBundleDir {
-        path: parent.to_path_buf(),
-        source,
-    })?;
-    let mut name = std::ffi::OsString::from(".");
-    name.push(path.file_name().unwrap_or_default());
-    name.push(format!(
-        ".tmp-{}-{}",
-        std::process::id(),
-        SEQUENCE.fetch_add(1, Ordering::Relaxed)
-    ));
-    let temporary = path.with_file_name(name);
-    let result = write(&temporary).and_then(|()| std::fs::rename(&temporary, path));
-    // Also after a success: renaming one link onto another of the same file
-    // leaves both names in place.
-    let _ = std::fs::remove_file(&temporary);
-    result.map_err(|source| AssetExecutionError::WriteRawBundle {
-        path: path.to_path_buf(),
-        source,
+fn add_dependencies<'a>(info: &'a AssetBundleInfo, selected: &mut HashSet<&'a str>) {
+    let mut pending: Vec<&str> = selected.iter().copied().collect();
+    while let Some(name) = pending.pop() {
+        for dependency in &info.bundles[name].dependencies {
+            if let Some((dependency, _)) = info.bundles.get_key_value(dependency) {
+                if selected.insert(dependency) {
+                    pending.push(dependency);
+                }
+            }
+        }
+    }
+}
+
+/// A catalogue with fewer bundles, and of each only what a viewer needs to
+/// load it.
+#[derive(Serialize)]
+struct CostumeCatalog<'a> {
+    version: &'a Option<String>,
+    os: &'a Option<String>,
+    bundles: BTreeMap<&'a str, CostumeBundle<'a>>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CostumeBundle<'a> {
+    bundle_name: &'a str,
+    hash: &'a str,
+    crc: i64,
+    file_size: i64,
+    dependencies: &'a [String],
+}
+
+fn costume_catalog(catalog: &[u8], patterns: &[String]) -> Result<Vec<u8>, AssetExecutionError> {
+    let info: AssetBundleInfo = rmp_serde::from_slice(catalog)
+        .map_err(|error| AssetExecutionError::AssetInfoDecode(error.to_string()))?;
+    let patterns = compile_patterns(patterns);
+    let names = info.bundles.keys().map(String::as_str);
+    let mut selected = names.filter(|name| matches_any(&patterns, name)).collect();
+    add_dependencies(&info, &mut selected);
+    let bundles = selected.into_iter().map(|name| {
+        let detail = &info.bundles[name];
+        let bundle = CostumeBundle {
+            bundle_name: &detail.bundle_name,
+            hash: &detail.hash,
+            crc: detail.crc,
+            file_size: detail.file_size,
+            dependencies: &detail.dependencies,
+        };
+        (name, bundle)
+    });
+    rmp_serde::to_vec_named(&CostumeCatalog {
+        version: &info.version,
+        os: &info.os,
+        bundles: bundles.collect(),
     })
+    .map_err(|error| AssetExecutionError::BlockingTask(error.to_string()))
+}
+
+/// Hard-links every file below `source` to the same place below `target`.
+fn link_tree(source: &Path, target: &Path) -> std::io::Result<()> {
+    for entry in std::fs::read_dir(source)? {
+        let entry = entry?;
+        let (from, to) = (entry.path(), target.join(entry.file_name()));
+        if entry.file_type()?.is_dir() {
+            link_tree(&from, &to)?;
+        } else if !FileStamp::read(&from)?.matches(&to) {
+            replace_file(&to, |temporary| std::fs::hard_link(&from, temporary))
+                .map_err(std::io::Error::other)?;
+        }
+    }
+    Ok(())
 }
 
 async fn blocking<T: Send + 'static>(
@@ -839,6 +910,7 @@ mod tests {
     use crate::core::config::SupersededBundles;
     use crate::core::models::{AssetUpdateRequest, ExecutionSummary};
     use crate::core::pipeline::prepare_asset_run;
+    use crate::core::published_files::PublishedCatalog;
     use sekai_asset_pipeline::AssetCategory;
 
     #[derive(Clone, Default)]
@@ -1182,6 +1254,61 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn only_a_rebuild_of_the_first_region_is_shared_by_name() {
+        let mut setup = Setup::new().await;
+        setup.serve(
+            "jp",
+            &[
+                ("body/a", bundle(1, "jp body")),
+                ("body/b", bundle(2, "same")),
+            ],
+        );
+        setup.serve(
+            "tw",
+            &[
+                ("body/a", bundle(10, "tw body")),
+                ("body/b", bundle(2, "same")),
+            ],
+        );
+        setup.update("jp", "1").await;
+        assert_eq!(setup.update("tw", "").await.1, [""; 0]);
+
+        // tw changes the costume: its build is no longer a rebuild of jp's.
+        let changed = "tw's own body".repeat(1000);
+        setup.serve(
+            "tw",
+            &[
+                ("body/a", bundle(11, &changed)),
+                ("body/b", bundle(2, "same")),
+            ],
+        );
+        assert_eq!(setup.update("tw", "").await.1, ["GET tw body/a"]);
+        assert_eq!(setup.read("tw/bundles/body/a.bundle"), changed);
+        setup.serve(
+            "tw",
+            &[
+                ("body/a", bundle(10, "tw body")),
+                ("body/b", bundle(2, "same")),
+            ],
+        );
+        assert_eq!(setup.update("tw", "").await.1, [""; 0]);
+
+        // Behind another region, jp's build is no replacement for tw's own.
+        let tw = setup.config.regions.get_mut("tw").unwrap();
+        tw.export.raw_bundles.as_mut().unwrap().share_with = ["kr", "jp"].map(String::from).into();
+        let (_, requests) = setup.update("tw", "").await;
+
+        assert_eq!(requests, ["GET tw body/a"]);
+        assert_eq!(setup.read("tw/bundles/body/a.bundle"), "tw body");
+        assert_eq!(setup.read("jp/bundles/body/a.bundle"), "jp body");
+        let shared = "bundles/body/b.bundle";
+        assert_eq!(
+            setup.inode(&format!("tw/{shared}")),
+            setup.inode(&format!("jp/{shared}"))
+        );
+    }
+
+    #[tokio::test]
     async fn a_shared_file_that_is_not_the_recorded_one_is_not_linked() {
         let setup = Setup::new().await;
         for region in ["jp", "tw"] {
@@ -1271,8 +1398,9 @@ mod tests {
         assert_eq!(published.catalog, "catalogs/3.msgpack");
         let previous = published.previous_catalog.as_deref();
         assert_eq!(previous, Some("catalogs/2.msgpack"));
+        // Each with its gzip copy.
         let files = std::fs::read_dir(setup.path("jp/catalogs")).unwrap();
-        assert_eq!(files.count(), 2);
+        assert_eq!(files.count(), 4);
 
         setup.serve("tw", &good);
         setup.update("tw", "").await;
@@ -1291,6 +1419,131 @@ mod tests {
         *app_version = "6.5.0".to_string();
         assert_eq!(setup.update("tw", "").await.1, ["HEAD tw a"]);
         assert_eq!(setup.published("tw").asset_version, "6.5.0-r28");
+    }
+
+    #[derive(serde::Deserialize)]
+    struct CostumeCatalogFile {
+        os: String,
+        bundles: BTreeMap<String, CostumeBundleRow>,
+    }
+
+    #[derive(Debug, PartialEq, serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct CostumeBundleRow {
+        hash: String,
+        crc: i64,
+        file_size: i64,
+        dependencies: Vec<String>,
+    }
+
+    #[tokio::test]
+    async fn a_costume_catalogue_goes_with_the_full_one() {
+        let mut setup = Setup::new().await;
+        let raw_bundles = |setup: &mut Setup, change: fn(&mut RawBundleExportConfig)| {
+            let jp = setup.config.regions.get_mut("jp").unwrap();
+            change(jp.export.raw_bundles.as_mut().unwrap());
+        };
+        raw_bundles(&mut setup, |raw_bundles| {
+            raw_bundles.costume_catalog = vec!["^body/".to_string()];
+        });
+        let body = Bundle {
+            dependencies: vec!["shader/live".to_string(), "gone".to_string()],
+            ..bundle(1, "body")
+        };
+        let bundles = [
+            ("body/a", body),
+            ("shader/live", bundle(2, "shader")),
+            ("music/a", bundle(3, "music")),
+        ];
+        setup.serve("jp", &bundles);
+        setup.update("jp", "1").await;
+        // What the costume master sync adds stays.
+        update_current(&setup.path("jp"), |current| {
+            current.data_version = Some("1.0.9".to_string());
+            current.app_version = Some("1.0".to_string());
+        })
+        .unwrap();
+        for version in ["2", "3"] {
+            setup.update("jp", version).await;
+        }
+
+        let published = setup.published("jp");
+        let name = "catalogs/3.costume.msgpack";
+        assert_eq!(published.costume_catalog.as_deref(), Some(name));
+        assert_eq!(published.data_version.as_deref(), Some("1.0.9"));
+        assert_eq!(published.app_version.as_deref(), Some("1.0"));
+        let bytes = std::fs::read(setup.path(&format!("jp/{name}"))).unwrap();
+        let catalogue: CostumeCatalogFile = rmp_serde::from_slice(&bytes).unwrap();
+        assert_eq!(catalogue.os, "ios");
+        let bundle = |crc: i64, size: i64, dependencies: &[&str]| CostumeBundleRow {
+            hash: format!("hash-{crc}"),
+            crc,
+            file_size: size,
+            dependencies: dependencies.iter().map(|d| (*d).to_string()).collect(),
+        };
+        let expected = [
+            ("body/a", bundle(1, 4, &["shader/live", "gone"])),
+            ("shader/live", bundle(2, 6, &[])),
+        ];
+        assert_eq!(
+            catalogue.bundles,
+            expected.map(|(name, row)| (name.to_string(), row)).into()
+        );
+        let mut files: Vec<_> = std::fs::read_dir(setup.path("jp/catalogs"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        files.sort();
+        let kept = [
+            "2.costume.msgpack",
+            "2.msgpack",
+            "3.costume.msgpack",
+            "3.msgpack",
+        ];
+        let kept: Vec<_> = kept
+            .iter()
+            .flat_map(|name| [(*name).to_string(), format!("{name}.gz")])
+            .collect();
+        assert_eq!(files, kept);
+
+        raw_bundles(&mut setup, |raw_bundles| {
+            raw_bundles.costume_catalog.clear()
+        });
+        setup.update("jp", "3").await;
+        assert_eq!(setup.published("jp").costume_catalog, None);
+    }
+
+    #[tokio::test]
+    async fn the_files_of_a_shared_directory_are_linked() {
+        let mut setup = Setup::new().await;
+        setup.serve("jp", &[]);
+        setup.serve("tw", &[]);
+        let tw = setup.config.regions.get_mut("tw").unwrap();
+        let raw_bundles = tw.export.raw_bundles.as_mut().unwrap();
+        raw_bundles.link_dirs = vec!["ui".to_string(), "absent".to_string()];
+        std::fs::create_dir_all(setup.path("jp/ui/archive")).unwrap();
+        std::fs::write(setup.path("jp/ui/archive/1.png"), "one").unwrap();
+
+        setup.update("tw", "").await;
+        let linked = |setup: &Setup| {
+            assert_eq!(
+                setup.inode("tw/ui/archive/1.png"),
+                setup.inode("jp/ui/archive/1.png")
+            );
+        };
+        linked(&setup);
+
+        // A replaced file is linked again.
+        std::fs::remove_file(setup.path("jp/ui/archive/1.png")).unwrap();
+        std::fs::write(setup.path("jp/ui/archive/1.png"), "replaced").unwrap();
+        setup.update("tw", "").await;
+        linked(&setup);
+
+        // Failing to link them does not fail the job.
+        std::fs::remove_dir_all(setup.path("tw/ui")).unwrap();
+        std::fs::write(setup.path("tw/ui"), "in the way").unwrap();
+        setup.update("tw", "").await;
+        assert_eq!(setup.read("tw/ui"), "in the way");
     }
 
     #[tokio::test]

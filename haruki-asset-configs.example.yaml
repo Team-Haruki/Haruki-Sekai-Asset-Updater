@@ -116,6 +116,16 @@ app_version_sync:
   request_timeout_secs: 15
   state_file: "./Data/runtime-versions.json"
 
+# Master data for a costume viewer (see README "Files for a costume viewer"). Needs jp and every other
+# region it should cover enabled with `export.raw_bundles.catalog_dir`.
+costume_master:
+  enabled: false
+  registry_url: "" # e.g. http://registry.example:8080; reads /v1/master/{region}/current
+  interval_secs: 300
+  request_timeout_secs: 60
+  cache_dir: "./Data/costume-master"
+  table_urls: {} # optional, by region, e.g. jp: "https://tables.example/{commit}/{name}"
+
 regions:
   jp:
     enabled: false
@@ -197,12 +207,18 @@ regions:
       #   superseded: # left out when the catalogue also has the replacement
       #     - pattern: "^live_pv/model/character/"
       #       by: "live_pv/model/characterv2/"
+      #   costume_catalog: # also publish a smaller catalogue with these bundles and their dependencies
+      #     - "^live_pv/model/(character(v2)?|music_item)/"
+      #     - "^character/motion/costume_setting/"
+      #     - "^model3d/motion/(result/|common/default$)"
+      #     - "^shader/live$"
       #   # In another region: hard-link what these regions already have instead of storing it again.
       #   # share_with: ["jp"] # same content; in order of preference, on the same filesystem and platform
-      #   # share_by_name: # also where the regions' builds differ, so not for localized bundles
+      #   # share_by_name: # from the first of them, also where the builds differ; not for localized bundles
       #   #   - "^live_pv/model/character(v2)?/"
       #   #   - "^character/motion/costume_setting/"
       #   #   - "^model3d/motion/"
+      #   # link_dirs: ["ui"] # directories in catalog_dir whose files are linked from those regions
     upload:
       enabled: false
       publish_asset_index: false # requires S3/FS root ending in {region}-assets; publish only after complete jobs

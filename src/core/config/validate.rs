@@ -5,7 +5,9 @@
 //! compile -- fails at this layer rather than at first use.
 
 use std::collections::BTreeMap;
+use std::path::{Component, Path};
 
+use crate::core::costume_master::REFERENCE_REGION;
 use crate::core::errors::ConfigError;
 
 use super::schema::{
@@ -88,6 +90,48 @@ pub(super) fn validate_app_version_sync(config: &AppVersionSyncConfig) -> Result
             value: "0".to_string(),
             expected: "a positive number of seconds".to_string(),
         });
+    }
+    Ok(())
+}
+
+/// Every region's costumes are compared with the reference region's, so that one
+/// has to publish a catalogue too.
+pub(super) fn validate_costume_master(config: &AppConfig) -> Result<(), ConfigError> {
+    let settings = &config.costume_master;
+    if !settings.enabled {
+        return Ok(());
+    }
+    let invalid = |field: &str, value: &str, expected: &str| ConfigError::InvalidValue {
+        field: format!("costume_master.{field}"),
+        value: value.to_string(),
+        expected: expected.to_string(),
+    };
+    let is_http = |url: &str| url.starts_with("http://") || url.starts_with("https://");
+    if !is_http(&settings.registry_url) {
+        let expected = "an http:// or https:// URL";
+        return Err(invalid("registry_url", &settings.registry_url, expected));
+    }
+    for url in settings.table_urls.values() {
+        if !is_http(url) || !url.contains("{name}") {
+            let expected = "an http:// or https:// URL with {name}";
+            return Err(invalid("table_urls", url, expected));
+        }
+    }
+    for (field, value) in [
+        ("interval_secs", settings.interval_secs),
+        ("request_timeout_secs", settings.request_timeout_secs),
+    ] {
+        if value == 0 {
+            return Err(invalid(field, "0", "a positive number of seconds"));
+        }
+    }
+    if settings.cache_dir.trim().is_empty() {
+        return Err(invalid("cache_dir", "", "a directory"));
+    }
+    let mut published = config.catalog_dirs().map(|(region, _)| region);
+    if !published.any(|region| region == REFERENCE_REGION) {
+        let expected = "an enabled `jp` region with `export.raw_bundles.catalog_dir`";
+        return Err(invalid("enabled", "true", expected));
     }
     Ok(())
 }
@@ -206,6 +250,20 @@ pub(super) fn validate_region_filter_regexes(
             &format!("regions.{region_name}.export.raw_bundles.share_by_name"),
             &raw_bundles.share_by_name,
         )?;
+        validate_regex_patterns(
+            &format!("regions.{region_name}.export.raw_bundles.costume_catalog"),
+            &raw_bundles.costume_catalog,
+        )?;
+        for dir in &raw_bundles.link_dirs {
+            let mut parts = Path::new(dir).components();
+            if dir.is_empty() || !parts.all(|part| matches!(part, Component::Normal(_))) {
+                return Err(ConfigError::InvalidValue {
+                    field: format!("regions.{region_name}.export.raw_bundles.link_dirs"),
+                    value: dir.clone(),
+                    expected: "a relative path without `..`".to_string(),
+                });
+            }
+        }
         let superseded: Vec<_> = raw_bundles
             .superseded
             .iter()
@@ -391,6 +449,7 @@ pub(super) fn validate_asset_studio_read_kind(field: &str, value: &str) -> Resul
 mod tests {
     use super::*;
 
+    use crate::core::config::{RawBundleExportConfig, RegionExportConfig};
     use crate::core::errors::ConfigError;
 
     #[test]
@@ -423,6 +482,78 @@ mod tests {
         assert_eq!(parsed.interval_secs, 60);
         assert!(parsed.auto_submit);
         assert_eq!(parsed.state_file, "./Data/runtime-versions.json");
+    }
+
+    #[test]
+    fn costume_master_settings_are_validated() {
+        let valid: AppConfig = yaml_serde::from_str(
+            r#"
+costume_master:
+  enabled: true
+  registry_url: "http://registry"
+  table_urls:
+    jp: "https://tables.example/{commit}/{name}"
+regions:
+  jp:
+    enabled: true
+    export:
+      raw_bundles:
+        catalog_dir: "./jp"
+"#,
+        )
+        .unwrap();
+        assert_eq!(valid.costume_master.interval_secs, 300);
+        validate_costume_master(&valid).unwrap();
+
+        let refused = |field: &str, change: fn(&mut AppConfig)| {
+            let mut config = valid.clone();
+            change(&mut config);
+            let error = validate_costume_master(&config).unwrap_err().to_string();
+            assert!(
+                error.contains(&format!("costume_master.{field}")),
+                "{error}"
+            );
+            config.costume_master.enabled = false;
+            validate_costume_master(&config).unwrap();
+        };
+        refused("registry_url", |config| {
+            config.costume_master.registry_url = "registry".to_string();
+        });
+        refused("table_urls", |config| {
+            let urls = &mut config.costume_master.table_urls;
+            urls.insert("tw".to_string(), "https://tables.example/".to_string());
+        });
+        refused("interval_secs", |config| {
+            config.costume_master.interval_secs = 0;
+        });
+        refused("request_timeout_secs", |config| {
+            config.costume_master.request_timeout_secs = 0;
+        });
+        refused("cache_dir", |config| {
+            config.costume_master.cache_dir = " ".to_string();
+        });
+        refused("enabled", |config| {
+            config.regions.get_mut("jp").unwrap().enabled = false;
+        });
+    }
+
+    #[test]
+    fn linked_directories_stay_inside_the_tree() {
+        let with = |dir: &str| RegionConfig {
+            export: RegionExportConfig {
+                raw_bundles: Some(RawBundleExportConfig {
+                    link_dirs: vec![dir.to_string()],
+                    ..RawBundleExportConfig::default()
+                }),
+                ..RegionExportConfig::default()
+            },
+            ..RegionConfig::default()
+        };
+        for dir in ["", "/ui", "../ui", "ui/../../x"] {
+            let error = validate_region_filter_regexes("tw", &with(dir)).unwrap_err();
+            assert!(error.to_string().contains("link_dirs"), "{error}");
+        }
+        validate_region_filter_regexes("tw", &with("ui/backgrounds")).unwrap();
     }
 
     #[test]

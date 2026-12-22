@@ -995,12 +995,13 @@ dependencies = [
 
 [[package]]
 name = "haruki-sekai-asset-updater"
-version = "7.7.1"
+version = "7.8.0"
 dependencies = [
  "aes",
  "axum",
  "cbc",
  "chrono",
+ "flate2",
  "futures-util",
  "hex",
  "mime_guess",

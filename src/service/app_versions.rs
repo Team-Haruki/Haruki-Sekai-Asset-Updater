@@ -180,7 +180,7 @@ const REGISTRY_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
 /// registry is noticed after about 60 + 6 × 10 = 120 s of silence.
 const REGISTRY_KEEPALIVE_RETRIES: u32 = 6;
 
-/// The HTTP client of the registry poller.
+/// The HTTP client of the registry pollers.
 ///
 /// The poller reuses its pooled connections on every tick. reqwest's
 /// defaults send the first keepalive probe after 15 s of idle and set
@@ -191,7 +191,7 @@ const REGISTRY_KEEPALIVE_RETRIES: u32 = 6;
 /// half-open socket (and a file descriptor) for each of them. So
 /// `TCP_USER_TIMEOUT` stays unset, and only several unanswered probes in a
 /// row end a connection. `timeout` still bounds every request.
-fn registry_client(timeout: Duration) -> reqwest::Client {
+pub(super) fn registry_client(timeout: Duration) -> reqwest::Client {
     let builder = reqwest::Client::builder()
         .connect_timeout(timeout)
         .timeout(timeout)
