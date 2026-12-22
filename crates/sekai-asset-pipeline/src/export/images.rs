@@ -309,8 +309,9 @@ fn encode_webp(
         }
         WebpEncoding::Lossy { quality } => {
             config.quality = f32::from(quality);
-            // The slowest one: a file is written once and downloaded often.
-            config.method = 6;
+            // 6 is less than 1% smaller and takes 25 times as long for an image
+            // with an alpha channel.
+            config.method = 5;
         }
     }
     let encoded = webp::Encoder::from_rgba(rgba, width, height).encode_advanced(&config);
