@@ -38,6 +38,9 @@ pub(crate) struct PublishedCatalog {
     pub costume_catalog: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub previous_catalog: Option<String>,
+    /// The directory with the smaller files per character, with a final `/`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub compact_master: Option<String>,
     pub in_scope: usize,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub missing: Vec<String>,

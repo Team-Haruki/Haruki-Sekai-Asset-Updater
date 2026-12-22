@@ -36,6 +36,7 @@ use super::types::{NativeInMemoryMediaSource, PostProcessSummary};
 #[allow(clippy::too_many_arguments)]
 pub async fn post_process_exported_files(
     app_config: &PipelineOptions,
+    export_root: &Path,
     export_path: &Path,
     scoped_post_process: bool,
     scoped_files: &[PathBuf],
@@ -178,6 +179,7 @@ pub async fn post_process_exported_files(
     scoped_png_files.extend(surrogate_png_files);
     summary.generated_files.extend(
         handle_png_conversion(
+            export_root,
             export_path,
             &scoped_png_files,
             region,

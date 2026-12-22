@@ -190,6 +190,8 @@ pub struct ImageBackendConfig {
     pub backend: ImageBackend,
     pub png_compression: ImagePngCompression,
     pub webp_lossless: bool,
+    /// For lossy WebP, from 1 to 100.
+    pub webp_quality: u8,
     pub jpeg_quality: u8,
 }
 
@@ -438,6 +440,7 @@ impl Default for ImageBackendConfig {
             backend: ImageBackend::Rust,
             png_compression: ImagePngCompression::Fast,
             webp_lossless: true,
+            webp_quality: 85,
             jpeg_quality: 95,
         }
     }
@@ -938,7 +941,7 @@ pub struct RawBundleExportConfig {
     /// every selected bundle is on disk. Omit to publish neither.
     pub catalog_dir: Option<String>,
     /// Bundles of a costume viewer. They, and what they depend on, make up a
-    /// smaller catalogue, `catalogs/<version>.costume.msgpack`.
+    /// smaller catalogue, `catalogs/<version>-<digest>.costume.msgpack`.
     pub costume_catalog: Vec<String>,
     /// Directories under the `catalog_dir` of the `share_with` regions whose
     /// files this region hard-links into its own.
@@ -1001,12 +1004,40 @@ impl Default for HcaExportConfig {
 #[serde(default, deny_unknown_fields)]
 pub struct ImageExportConfig {
     pub formats: Vec<ImageOutputFormat>,
+    /// The first rule that matches an image decides how it is encoded.
+    pub rules: Vec<ImageRuleConfig>,
+}
+
+/// Encodes some of a region's images differently.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ImageRuleConfig {
+    /// Matched against the image's path below the region's directory, without
+    /// its extension: `startapp/thumbnail/costume/body_0001`.
+    pub pattern: String,
+    /// Instead of the region's formats.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub formats: Option<Vec<ImageOutputFormat>>,
+    /// Instead of `backends.image.webp_lossless`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub webp_lossless: Option<bool>,
+    /// Instead of `backends.image.webp_quality`. Makes WebP lossy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub webp_quality: Option<u8>,
+}
+
+impl ImageRuleConfig {
+    pub fn output_formats(&self, images: &ImageExportConfig) -> Vec<ImageOutputFormat> {
+        let formats = self.formats.as_ref().unwrap_or(&images.formats);
+        dedupe_image_formats(formats.clone())
+    }
 }
 
 impl Default for ImageExportConfig {
     fn default() -> Self {
         Self {
             formats: vec![ImageOutputFormat::Png],
+            rules: Vec::new(),
         }
     }
 }
@@ -1224,6 +1255,7 @@ mod tests {
                 ImageOutputFormat::Webp,
                 ImageOutputFormat::Jpg,
             ],
+            ..Default::default()
         };
 
         assert_eq!(

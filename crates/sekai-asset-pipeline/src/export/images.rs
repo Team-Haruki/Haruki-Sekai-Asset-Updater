@@ -1,16 +1,17 @@
 use std::borrow::Cow;
+use std::collections::HashSet;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 
 use image::codecs::jpeg::JpegEncoder;
 use image::codecs::png::{CompressionType, FilterType, PngEncoder};
-use image::codecs::webp::WebPEncoder;
-use image::{ExtendedColorType, ImageEncoder, ImageReader};
+use image::error::{EncodingError, ImageFormatHint};
+use image::{ExtendedColorType, ImageEncoder, ImageError, ImageReader};
 
 use crate::{
     ExportPipelineError, ImageEncodingOptions as ImageBackendConfig,
     ImageFormat as ImageOutputFormat, PipelineRegionOptions as RegionConfig,
-    PngCompression as ImagePngCompression,
+    PngCompression as ImagePngCompression, WebpEncoding,
 };
 
 use super::limits::acquire_cpu_budget_permit_blocking;
@@ -21,7 +22,9 @@ use super::types::{
     UNITY_ENGINE_RGBA_IR_MAGIC,
 };
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn handle_png_conversion(
+    export_root: &Path,
     export_path: &Path,
     scoped_files: &[PathBuf],
     region: &RegionConfig,
@@ -30,21 +33,28 @@ pub(super) async fn handle_png_conversion(
     cpu_budget: usize,
     scoped_post_process: bool,
 ) -> Result<Vec<PathBuf>, ExportPipelineError> {
-    let output_formats = region.export.images.output_formats();
-    let secondary_formats = output_formats
-        .iter()
-        .copied()
-        .filter(|format| *format != ImageOutputFormat::Png)
-        .collect::<Vec<_>>();
-    if secondary_formats.is_empty() {
+    let images = region.export.images.clone();
+    if images.rules.is_empty() && images.output_formats() == [ImageOutputFormat::Png] {
         return Ok(Vec::new());
     }
 
     let png_files =
         post_process_files_by_extension(export_path, scoped_post_process, scoped_files, "png")?;
-    let keep_png = output_formats.contains(&ImageOutputFormat::Png);
-    let image_backend = image_backend.clone();
+    let (export_root, image_backend) = (export_root.to_path_buf(), *image_backend);
+    let exported: HashSet<PathBuf> = scoped_files.iter().cloned().collect();
     run_path_tasks(png_files, image_concurrency, move |png_file| {
+        let (formats, image_backend) = images.outputs_for(&export_root, &png_file, &image_backend);
+        // An image that was written in all its formats at once is done already.
+        let missing: Vec<_> = formats
+            .iter()
+            .filter(|format| **format != ImageOutputFormat::Png)
+            .map(|format| (image_output_file_for_format(&png_file, *format), *format))
+            .filter(|(output, _)| !(exported.contains(output) && output.exists()))
+            .collect();
+        let keep_png = formats.contains(&ImageOutputFormat::Png);
+        if missing.is_empty() && keep_png {
+            return Ok(Vec::new());
+        }
         let _cpu_permit = acquire_cpu_budget_permit_blocking(cpu_budget)?.permit;
         let payload = std::fs::read(&png_file).map_err(|source| ExportPipelineError::Io {
             path: png_file.clone(),
@@ -52,9 +62,8 @@ pub(super) async fn handle_png_conversion(
         })?;
         let image = decode_image_payload_bytes(&payload, &png_file)?;
         let mut generated = Vec::new();
-        for format in &secondary_formats {
-            let output = image_output_file_for_format(&png_file, *format);
-            write_dynamic_image_to_image_file(&image, &output, *format, &image_backend)?;
+        for (output, format) in missing {
+            write_dynamic_image_to_image_file(&image, &output, format, &image_backend)?;
             generated.push(output);
         }
         if !keep_png {
@@ -131,7 +140,10 @@ pub(super) fn write_dynamic_image_to_image_file(
         ImageOutputFormat::Jpg => {
             write_dynamic_image_to_jpeg_file(image, output_file, image_backend.jpeg_quality)
         }
-        ImageOutputFormat::Webp => write_dynamic_image_to_webp_file(image, output_file),
+        ImageOutputFormat::Webp => {
+            let encoded = encode_dynamic_image(image, output_file, format, image_backend)?;
+            write_encoded_image(output_file, &encoded)
+        }
     }
 }
 
@@ -193,12 +205,8 @@ pub(super) fn encode_dynamic_image(
                 &converted
             };
             let (width, height) = rgba.dimensions();
-            WebPEncoder::new_lossless(&mut buffer).encode(
-                rgba.as_raw(),
-                width,
-                height,
-                ExtendedColorType::Rgba8,
-            )
+            encode_webp(rgba.as_raw(), width, height, image_backend.webp)
+                .map(|encoded| buffer = encoded)
         }
     }
     .map_err(|source| ExportPipelineError::Image {
@@ -244,12 +252,13 @@ pub(super) fn encode_native_rgba_ir(
                 ExtendedColorType::Rgb8,
             )
         }
-        ImageOutputFormat::Webp => WebPEncoder::new_lossless(&mut buffer).encode(
+        ImageOutputFormat::Webp => encode_webp(
             rgba.as_ref(),
             raw_rgba.width,
             raw_rgba.height,
-            ExtendedColorType::Rgba8,
-        ),
+            image_backend.webp,
+        )
+        .map(|encoded| buffer = encoded),
     }
     .map_err(|source| ExportPipelineError::Image {
         path: output_file.to_path_buf(),
@@ -268,13 +277,34 @@ pub(super) fn write_encoded_image(
     })
 }
 
-pub(super) fn write_dynamic_image_to_webp_file(
-    image: &image::DynamicImage,
-    webp_file: &Path,
-) -> Result<(), ExportPipelineError> {
-    let backend = ImageBackendConfig::default();
-    let encoded = encode_dynamic_image(image, webp_file, ImageOutputFormat::Webp, &backend)?;
-    write_encoded_image(webp_file, &encoded)
+/// `rgba` holds `width * height` pixels.
+fn encode_webp(
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+    encoding: WebpEncoding,
+) -> Result<Vec<u8>, ImageError> {
+    let failed = |message: String| {
+        let format = ImageFormatHint::Name("WebP".to_string());
+        ImageError::Encoding(EncodingError::new(format, message))
+    };
+    let mut config = webp::WebPConfig::new()
+        .map_err(|()| failed("libwebp refused its default settings".to_string()))?;
+    match encoding {
+        WebpEncoding::Lossless => {
+            config.lossless = 1;
+            // Also the colour of transparent pixels.
+            config.exact = 1;
+        }
+        WebpEncoding::Lossy { quality } => {
+            config.quality = f32::from(quality);
+            // The slowest one: a file is written once and downloaded often.
+            config.method = 6;
+        }
+    }
+    let encoded = webp::Encoder::from_rgba(rgba, width, height).encode_advanced(&config);
+    let encoded = encoded.map_err(|error| failed(format!("{error:?}")))?;
+    Ok(encoded.to_vec())
 }
 
 pub(super) fn write_dynamic_image_to_png_file(

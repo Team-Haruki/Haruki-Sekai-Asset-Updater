@@ -14,6 +14,7 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 use futures_util::StreamExt;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use super::model::{AssetExecutionContext, BundleFetch, DownloadTask};
 use crate::core::config::{
@@ -783,8 +784,9 @@ impl AssetExecutionContext {
             .filter(|patterns| !patterns.is_empty());
         let costume_catalog = match costume_patterns {
             Some(patterns) => {
-                let name = costume_catalog_name(&catalog);
-                publish_file(&root.join(&name), &costume_catalog(bytes, patterns)?)?;
+                let costumes = costume_catalog(bytes, patterns)?;
+                let name = costume_catalog_name(&catalog, &costumes);
+                publish_file(&root.join(&name), &costumes)?;
                 Some(name)
             }
             None => None,
@@ -813,7 +815,7 @@ impl AssetExecutionContext {
             previous.catalog != catalog && *name != catalog && is_published_catalog(name)
         });
         if let Some(obsolete) = obsolete {
-            for path in [costume_catalog_name(&obsolete), obsolete].map(|name| root.join(name)) {
+            for path in published_catalog_files(root, &obsolete) {
                 let _ = std::fs::remove_file(gzip_path(&path));
                 let _ = std::fs::remove_file(path);
             }
@@ -853,10 +855,39 @@ impl AssetExecutionContext {
     }
 }
 
-/// The costume catalogue that belongs to a published one.
-fn costume_catalog_name(catalog: &str) -> String {
+const COSTUME_CATALOG_SUFFIX: &str = ".costume.msgpack";
+
+/// The costume catalogue that belongs to a published one. Its name changes with
+/// its content, because caches keep a catalogue for long.
+fn costume_catalog_name(catalog: &str, content: &[u8]) -> String {
     let name = catalog.strip_suffix(".msgpack").unwrap_or(catalog);
-    format!("{name}.costume.msgpack")
+    let digest = hex::encode(Sha256::digest(content));
+    format!("{name}-{}{COSTUME_CATALOG_SUFFIX}", &digest[..8])
+}
+
+/// A published catalogue and the costume catalogues that belonged to it.
+fn published_catalog_files(root: &Path, catalog: &str) -> Vec<PathBuf> {
+    let full = root.join(catalog);
+    let mut files = Vec::new();
+    let version = full.file_stem().and_then(|name| name.to_str());
+    let folder = full.parent().map(std::fs::read_dir);
+    if let (Some(version), Some(Ok(entries))) = (version, folder) {
+        files.extend(entries.flatten().map(|entry| entry.path()).filter(|path| {
+            let name = path.file_name().and_then(|name| name.to_str());
+            let of_costumes = name.and_then(|name| {
+                name.strip_prefix(version)?
+                    .strip_suffix(COSTUME_CATALOG_SUFFIX)
+            });
+            // Up to 7.9 the name had no digest.
+            of_costumes.is_some_and(|rest| {
+                let digest = rest.strip_prefix('-').unwrap_or_default();
+                rest.is_empty()
+                    || (digest.len() == 8 && digest.bytes().all(|byte| byte.is_ascii_hexdigit()))
+            })
+        }));
+    }
+    files.push(full);
+    files
 }
 
 /// Only a name this module writes is ever deleted, whatever `current.json` says.
@@ -927,7 +958,10 @@ fn costume_catalog(catalog: &[u8], patterns: &[String]) -> Result<Vec<u8>, Asset
         let detail = &info.bundles[name];
         let bundle = CostumeBundle {
             bundle_name: &detail.bundle_name,
-            hash: &detail.hash,
+            // Random digits, a third of the compressed file. A client without
+            // it names a bundle's content by checksum and size, as it has to
+            // where the game's catalogue has none.
+            hash: "",
             crc: detail.crc,
             file_size: detail.file_size,
             dependencies: &detail.dependencies,
@@ -1538,20 +1572,24 @@ mod tests {
             current.app_version = Some("1.0".to_string());
         })
         .unwrap();
+        // The first has a second costume catalogue, under the name of 7.9.
+        for name in ["1.costume.msgpack", "other.costume.msgpack"] {
+            publish_file(&setup.path(&format!("jp/catalogs/{name}")), b"old").unwrap();
+        }
         for version in ["2", "3"] {
             setup.update("jp", version).await;
         }
 
         let published = setup.published("jp");
-        let name = "catalogs/3.costume.msgpack";
-        assert_eq!(published.costume_catalog.as_deref(), Some(name));
+        let name = published.costume_catalog.clone().unwrap();
+        assert!(name.starts_with("catalogs/3-") && name.ends_with(".costume.msgpack"));
         assert_eq!(published.data_version.as_deref(), Some("1.0.9"));
         assert_eq!(published.app_version.as_deref(), Some("1.0"));
         let bytes = std::fs::read(setup.path(&format!("jp/{name}"))).unwrap();
         let catalogue: CostumeCatalogFile = rmp_serde::from_slice(&bytes).unwrap();
         assert_eq!(catalogue.os, "ios");
         let bundle = |crc: i64, size: i64, dependencies: &[&str]| CostumeBundleRow {
-            hash: format!("hash-{crc}"),
+            hash: String::new(),
             crc,
             file_size: size,
             dependencies: dependencies.iter().map(|d| (*d).to_string()).collect(),
@@ -1569,15 +1607,17 @@ mod tests {
             .map(|entry| entry.unwrap().file_name().into_string().unwrap())
             .collect();
         files.sort();
+        let digest = &name["catalogs/3-".len()..];
         let kept = [
-            "2.costume.msgpack",
-            "2.msgpack",
-            "3.costume.msgpack",
-            "3.msgpack",
+            format!("2-{digest}"),
+            "2.msgpack".to_string(),
+            format!("3-{digest}"),
+            "3.msgpack".to_string(),
+            "other.costume.msgpack".to_string(),
         ];
         let kept: Vec<_> = kept
             .iter()
-            .flat_map(|name| [(*name).to_string(), format!("{name}.gz")])
+            .flat_map(|name| [name.clone(), format!("{name}.gz")])
             .collect();
         assert_eq!(files, kept);
 

@@ -78,7 +78,8 @@ pub(super) async fn run_unity_rs_object_export(
     // This whole closure already runs under one CPU-budget permit, so taking a
     // second one per image would deadlock against itself.
     let image_encode = NativeImageEncodeSettings {
-        backend: app_config.backends.image.clone(),
+        export_root: output_dir.clone(),
+        backend: app_config.backends.image,
         cpu_budget: None,
         memory_limit_bytes: app_config.resources.memory.max_in_flight_bundle_bytes,
     };

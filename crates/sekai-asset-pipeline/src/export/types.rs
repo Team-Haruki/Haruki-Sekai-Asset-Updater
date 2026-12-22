@@ -320,10 +320,23 @@ pub(super) struct NativeObjectExportOptions<'a> {
 /// rebuilt an `RgbaImage` from it at flush time.
 #[derive(Debug, Clone, Default)]
 pub(super) struct NativeImageEncodeSettings {
+    /// The region's directory, which image rules start from.
+    pub(super) export_root: PathBuf,
     pub(super) backend: ImageBackendConfig,
     /// `None` skips the CPU-budget permit, matching the old flat-pipeline mode.
     pub(super) cpu_budget: Option<usize>,
     pub(super) memory_limit_bytes: usize,
+}
+
+impl NativeImageEncodeSettings {
+    pub(super) fn outputs_for(
+        &self,
+        target: &Path,
+        region: &RegionConfig,
+    ) -> (Vec<ImageOutputFormat>, ImageBackendConfig) {
+        let images = &region.export.images;
+        images.outputs_for(&self.export_root, target, &self.backend)
+    }
 }
 
 #[derive(Debug, Serialize)]

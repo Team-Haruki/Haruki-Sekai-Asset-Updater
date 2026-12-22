@@ -71,6 +71,7 @@ pub async fn extract_unity_asset_bundle(
     .await?;
     let mut summary = post_process_exported_files(
         options,
+        &payload_export.export_root,
         &payload_export.export_path,
         payload_export.native_scoped_post_process,
         &payload_export.native_written_files,

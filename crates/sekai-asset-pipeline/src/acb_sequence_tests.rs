@@ -419,6 +419,7 @@ fn disk_and_memory_pipeline_paths_include_sidecars_in_generated_files() {
             let result = crate::post_process_exported_files(
                 &options,
                 dir.path(),
+                dir.path(),
                 true,
                 std::slice::from_ref(&source),
                 vec![memory],
@@ -456,6 +457,7 @@ fn unsupported_cues_keep_recoverable_input_and_legacy_audio() {
             let options = crate::test_support::processing_pipeline_options();
             let result = crate::post_process_exported_files(
                 &options,
+                dir.path(),
                 dir.path(),
                 true,
                 std::slice::from_ref(&source),

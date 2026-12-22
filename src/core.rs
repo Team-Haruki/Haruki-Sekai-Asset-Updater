@@ -2,6 +2,7 @@ pub mod app_versions;
 pub(crate) mod asset_bpm;
 pub mod asset_execution;
 pub(crate) mod asset_index;
+pub(crate) mod compact_table;
 pub mod config;
 pub(crate) mod costume_master;
 pub mod download_records;

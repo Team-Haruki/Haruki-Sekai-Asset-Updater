@@ -1,4 +1,7 @@
 use std::collections::BTreeMap;
+use std::path::Path;
+
+use regex::Regex;
 
 #[derive(Debug, Clone)]
 pub struct PipelineOptions {
@@ -49,10 +52,10 @@ pub enum MediaBackend {
     Cli,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy)]
 pub struct ImageEncodingOptions {
     pub png_compression: PngCompression,
-    pub webp_lossless: bool,
+    pub webp: WebpEncoding,
     pub jpeg_quality: u8,
 }
 
@@ -60,10 +63,19 @@ impl Default for ImageEncodingOptions {
     fn default() -> Self {
         Self {
             png_compression: PngCompression::Fast,
-            webp_lossless: true,
+            webp: WebpEncoding::Lossless,
             jpeg_quality: 95,
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WebpEncoding {
+    Lossless,
+    /// From 1 to 100. The alpha channel stays lossless.
+    Lossy {
+        quality: u8,
+    },
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -176,11 +188,48 @@ pub struct HcaExportOptions {
 #[derive(Debug, Clone)]
 pub struct ImageExportOptions {
     pub formats: Vec<ImageFormat>,
+    pub rules: Vec<ImageRule>,
+}
+
+/// Encodes some images differently from the rest of the region.
+#[derive(Debug, Clone)]
+pub struct ImageRule {
+    /// Matched against the image's path below the region's directory, with `/`
+    /// and without the extension.
+    pub pattern: Regex,
+    pub formats: Vec<ImageFormat>,
+    pub webp: WebpEncoding,
 }
 
 impl ImageExportOptions {
+    /// The formats of images that no rule matches.
     pub fn output_formats(&self) -> Vec<ImageFormat> {
         dedupe(&self.formats)
+    }
+
+    /// The formats and the encoding of the image at `target`, by the first rule
+    /// that matches it.
+    pub fn outputs_for(
+        &self,
+        export_root: &Path,
+        target: &Path,
+        encoding: &ImageEncodingOptions,
+    ) -> (Vec<ImageFormat>, ImageEncodingOptions) {
+        if self.rules.is_empty() {
+            return (self.output_formats(), *encoding);
+        }
+        let path = target.strip_prefix(export_root).unwrap_or(target);
+        let path = path.with_extension("").to_string_lossy().replace('\\', "/");
+        match self.rules.iter().find(|rule| rule.pattern.is_match(&path)) {
+            Some(rule) => {
+                let webp = rule.webp;
+                (
+                    dedupe(&rule.formats),
+                    ImageEncodingOptions { webp, ..*encoding },
+                )
+            }
+            None => (self.output_formats(), *encoding),
+        }
     }
 }
 
@@ -254,6 +303,7 @@ mod tests {
         assert_eq!(
             ImageExportOptions {
                 formats: vec![ImageFormat::Webp, ImageFormat::Png, ImageFormat::Webp],
+                rules: Vec::new(),
             }
             .output_formats(),
             vec![ImageFormat::Webp, ImageFormat::Png]

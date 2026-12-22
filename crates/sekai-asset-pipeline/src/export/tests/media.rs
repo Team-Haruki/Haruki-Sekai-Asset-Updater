@@ -139,6 +139,7 @@ fn post_process_sample_files_without_transcoding_if_present() {
                 .block_on(post_process_exported_files(
                     &options,
                     dir.path(),
+                    dir.path(),
                     false,
                     &[],
                     Vec::new(),
@@ -421,6 +422,7 @@ fn synthetic_post_process_covers_scoped_and_merged_orchestration() {
                 .block_on(post_process_exported_files(
                     &options,
                     &missing,
+                    &missing,
                     false,
                     &[],
                     vec![],
@@ -445,6 +447,7 @@ fn synthetic_post_process_covers_scoped_and_merged_orchestration() {
             let summary = runtime
                 .block_on(post_process_exported_files(
                     &options,
+                    dir.path(),
                     dir.path(),
                     true,
                     &scoped,

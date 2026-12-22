@@ -347,14 +347,36 @@ A browser cannot load a whole catalogue or a region's costume tables. Two settin
 add what a costume viewer reads instead:
 
 - `raw_bundles.costume_catalog` lists patterns for the bundles the viewer uses.
-  They, and what they depend on, go into `catalogs/<asset version>.costume.msgpack`
-  with only the hash, CRC, size and dependencies of each. `costumeCatalog` in
-  `current.json` names it.
+  They, and what they depend on, go into
+  `catalogs/<asset version>-<digest>.costume.msgpack` with only the CRC, size and
+  dependencies of each. `hash` is always empty, because it would take up a third of
+  the compressed file: tell two builds of a bundle apart by CRC and size.
+  `costumeCatalog` in `current.json` names the file. The name changes with the
+  content, so it can be cached for long.
 - `costume_master` cuts the master data into `master/characters/<id>.json`, one
   file per game character, in every enabled region with a `catalog_dir`. A file has
   the character's rows of the costume tables and `costume3dSources`: how each
   costume was first given out (card, shop, gacha, pass, pack, event or from the
   start), the year, and which regions have it if `jp` does not.
+- `master/compact/<id>.json` has the same rows for a client that downloads them
+  over the internet, in a tenth of the size. `compactMaster` in `current.json` names
+  the directory. A file changes only when the character's rows do: it does not
+  contain the data version.
+
+In a compact file a table is `{"<column>": [cells]}`, or `[]` without rows. Three
+more keys say how to read the cells:
+
+- `__ENUM__` (always there) has `{"<column>": [values]}`: the cells are indexes into
+  the values. A `null` cell stays `null`.
+- `__OPTIONAL__` has `{"<column>": true}`: a `null` cell means that the row does not
+  have the field.
+- `__DELTA__` has `{"<column>": true}`: every cell after the first is the difference
+  from the one before it. Such a column has only integers that JavaScript represents
+  exactly.
+
+`costume3ds` and `costume3dModels` have only the fields a viewer reads there. A client
+should ignore keys and columns it does not know, and fall back to
+`master/characters/` if there is no `compactMaster`.
 
 `costume_master` is independent of the asset jobs. Every `interval_secs` it asks
 `{registry_url}/v1/master/{region}/current` for the region's tables, downloads
@@ -372,6 +394,41 @@ number of consecutive failed polls.
 
 The catalogues and the character files have a gzip copy next to them (`.gz`) for web
 servers that serve precompressed files.
+
+## Image rules
+
+`export.images.formats` applies to every image of a region. `export.images.rules`
+encodes some of them differently, for example to give a web page small thumbnails and
+keep the PNG files for everyone else:
+
+```yaml
+regions:
+  jp:
+    export:
+      images:
+        formats: ["png"]
+        rules:
+          - pattern: "^startapp/thumbnail/costume/"
+            formats: ["png", "webp"]
+            webp_quality: 85
+          - pattern: "^startapp/character/member/"
+            formats: ["webp"]
+            webp_lossless: true
+```
+
+- `pattern` is matched against the image's path below the region's directory, with
+  `/` and without the extension. The first rule that matches decides.
+- `formats` replaces the region's formats; without it they stay.
+- `webp_quality` (1 to 100) makes the WebP file lossy. The alpha channel stays
+  lossless, but the colour of fully transparent pixels is not kept. Without it,
+  `webp_lossless` decides, and without that the setting in `backends.image`.
+
+As an example, 60 costume thumbnails of 128x128 take 20.0 KB each as PNG, 13.1 KB as
+lossless WebP and 3.1 KB at quality 85.
+
+A rule applies to images exported from then on. To apply it to those already there,
+remove their bundles from the region's download record while no job is running, and
+start an update: it downloads and exports just those again.
 
 ## Runtime app versions
 
@@ -507,7 +564,9 @@ successful uploads are not rolled back.
   CPU usage; leave it disabled for full-throughput export runs.
 - `backends.image` controls Rust-side image encoding. Keep
   `png_compression: fast` for high-throughput exports unless smaller PNG output
-  is more important than CPU time.
+  is more important than CPU time. WebP is lossless with `webp_lossless: true` (the
+  default), else lossy with `webp_quality` (85). See
+  [Image rules](#image-rules) to choose it for some images only.
 - `concurrency.post_process` limits bundle post-processing. Keep it near the
   CPU budget for production full exports, and raise `concurrency.images` for
   image-heavy paths such as `character/member`.

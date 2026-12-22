@@ -2,7 +2,9 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::{ImageFormat as ImageOutputFormat, PipelineRegionOptions as RegionConfig};
+use crate::{
+    ImageEncodingOptions, ImageFormat as ImageOutputFormat, PipelineRegionOptions as RegionConfig,
+};
 
 use super::super::paths::strip_container_prefix;
 use super::super::types::{
@@ -87,6 +89,7 @@ pub(super) fn is_text_asset_decoded_usm_target(
 }
 
 pub(crate) fn native_image_surrogate_public_target(
+    export_root: &Path,
     target: &Path,
     region: &RegionConfig,
 ) -> PathBuf {
@@ -99,12 +102,8 @@ pub(crate) fn native_image_surrogate_public_target(
     {
         return target.to_path_buf();
     }
-    let format = region
-        .export
-        .images
-        .output_formats()
-        .into_iter()
-        .next()
-        .unwrap_or(ImageOutputFormat::Png);
+    let images = &region.export.images;
+    let (formats, _) = images.outputs_for(export_root, target, &ImageEncodingOptions::default());
+    let format = formats.first().copied().unwrap_or(ImageOutputFormat::Png);
     target.with_extension(image_format_extension(format))
 }
