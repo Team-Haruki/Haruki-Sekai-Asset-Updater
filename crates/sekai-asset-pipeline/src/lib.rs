@@ -54,10 +54,10 @@ pub use media::{
 pub use options::{
     AcbExportOptions, AssetStudioOptions, AudioExportOptions, AudioFormat, BackendsOptions,
     ConcurrencyOptions, CpuResourceOptions, CpuThrottleOptions, ExecutionOptions, HcaExportOptions,
-    ImageEncodingOptions, ImageExportOptions, ImageFormat, MediaBackend, MediaOptions,
+    ImageEncodingOptions, ImageExportOptions, ImageFormat, ImageRule, MediaBackend, MediaOptions,
     MemoryResourceOptions, PipelineOptions, PipelineRegionOptions, PngCompression,
     RegionExportOptions, RegionRuntimeOptions, ResourceOptions, RetryOptions, UsmExportOptions,
-    VideoExportOptions, VideoFormat,
+    VideoExportOptions, VideoFormat, WebpEncoding,
 };
 pub use path::{raw_bundle_output_path, validate_relative_bundle_path};
 pub use process::process_bundle;

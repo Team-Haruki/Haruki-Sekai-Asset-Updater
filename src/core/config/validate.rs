@@ -12,8 +12,8 @@ use crate::core::errors::ConfigError;
 
 use super::schema::{
     AppConfig, AppVersionSyncConfig, AudioExportConfig, AuthConfig, CryptoConfig, ImageBackend,
-    ImageBackendConfig, ImageExportConfig, MediaBackend, MediaBackendConfig, RegionConfig,
-    VideoExportConfig,
+    ImageBackendConfig, ImageExportConfig, ImageOutputFormat, MediaBackend, MediaBackendConfig,
+    RegionConfig, VideoExportConfig,
 };
 
 pub(super) fn validate_region_names(config: &AppConfig) -> Result<(), ConfigError> {
@@ -358,27 +358,56 @@ pub(super) fn validate_image_backend(image: &ImageBackendConfig) -> Result<(), C
     match image.backend {
         ImageBackend::Rust => {}
     }
-    if !(1..=100).contains(&image.jpeg_quality) {
-        return Err(ConfigError::InvalidValue {
-            field: "backends.image.jpeg_quality".to_string(),
-            value: image.jpeg_quality.to_string(),
-            expected: "an integer from 1 to 100".to_string(),
-        });
+    validate_quality("backends.image.jpeg_quality", image.jpeg_quality)?;
+    validate_quality("backends.image.webp_quality", image.webp_quality)
+}
+
+fn validate_quality(field: &str, quality: u8) -> Result<(), ConfigError> {
+    if (1..=100).contains(&quality) {
+        return Ok(());
     }
-    Ok(())
+    Err(ConfigError::InvalidValue {
+        field: field.to_string(),
+        value: quality.to_string(),
+        expected: "an integer from 1 to 100".to_string(),
+    })
 }
 
 pub(super) fn validate_image_export_config(
     region_name: &str,
     images: &ImageExportConfig,
 ) -> Result<(), ConfigError> {
-    let formats = images.output_formats();
-    if formats.is_empty() {
-        return Err(ConfigError::InvalidValue {
-            field: format!("regions.{region_name}.export.images.formats"),
+    let field = format!("regions.{region_name}.export.images");
+    let has_formats = |field: String, formats: &[ImageOutputFormat]| {
+        if !formats.is_empty() {
+            return Ok(());
+        }
+        Err(ConfigError::InvalidValue {
+            field,
             value: "[]".to_string(),
             expected: "at least one of png, jpg, or webp".to_string(),
-        });
+        })
+    };
+    has_formats(format!("{field}.formats"), &images.formats)?;
+    for (index, rule) in images.rules.iter().enumerate() {
+        let field = format!("{field}.rules[{index}]");
+        validate_regex_patterns(
+            &format!("{field}.pattern"),
+            std::slice::from_ref(&rule.pattern),
+        )?;
+        has_formats(format!("{field}.formats"), &rule.output_formats(images))?;
+        let quality_field = format!("{field}.webp_quality");
+        let Some(quality) = rule.webp_quality else {
+            continue;
+        };
+        validate_quality(&quality_field, quality)?;
+        if rule.webp_lossless == Some(true) {
+            return Err(ConfigError::InvalidValue {
+                field: quality_field,
+                value: quality.to_string(),
+                expected: "no quality together with `webp_lossless: true`".to_string(),
+            });
+        }
     }
     Ok(())
 }
@@ -872,9 +901,25 @@ regions:
             assert!(validate_region_filter_regexes("jp", &region).is_err());
         }
 
-        assert!(
-            validate_image_export_config("jp", &ImageExportConfig { formats: vec![] }).is_err()
-        );
+        let images = |yaml: &str| yaml_serde::from_str::<ImageExportConfig>(yaml).unwrap();
+        let error = |yaml: &str| {
+            let error = validate_image_export_config("jp", &images(yaml)).unwrap_err();
+            error.to_string()
+        };
+        assert!(error("formats: []").contains("images.formats"));
+        assert!(error("rules: [{pattern: '('}]").contains("rules[0].pattern"));
+        assert!(error("rules: [{pattern: a, formats: []}]").contains("rules[0].formats"));
+        for rule in ["webp_quality: 0", "webp_quality: 85, webp_lossless: true"] {
+            let error = error(&format!("rules: [{{pattern: a, {rule}}}]"));
+            assert!(error.contains("rules[0].webp_quality"), "{error}");
+        }
+        let good = "rules: [{pattern: a}, {pattern: b, formats: [webp], webp_quality: 85}]";
+        assert!(validate_image_export_config("jp", &images(good)).is_ok());
+        let backend = ImageBackendConfig {
+            webp_quality: 101,
+            ..ImageBackendConfig::default()
+        };
+        assert!(validate_image_backend(&backend).is_err());
         assert!(validate_video_export_config(
             "jp",
             &VideoExportConfig {

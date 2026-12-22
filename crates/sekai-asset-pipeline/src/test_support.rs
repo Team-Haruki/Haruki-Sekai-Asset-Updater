@@ -69,6 +69,7 @@ pub(crate) fn processing_pipeline_options() -> PipelineOptions {
                 hca: HcaExportOptions { decode: true },
                 images: ImageExportOptions {
                     formats: vec![ImageFormat::Png],
+                    rules: Vec::new(),
                 },
                 video: VideoExportOptions {
                     formats: vec![VideoFormat::M2v],

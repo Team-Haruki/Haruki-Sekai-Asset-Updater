@@ -31,6 +31,7 @@ pub async fn process_bundle(
     .await?;
     let summary = post_process_exported_files(
         options,
+        &payload_export.export_root,
         &payload_export.export_path,
         payload_export.native_scoped_post_process,
         &payload_export.native_written_files,

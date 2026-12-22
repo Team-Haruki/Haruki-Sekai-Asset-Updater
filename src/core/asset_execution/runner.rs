@@ -792,6 +792,7 @@ impl AssetExecutionContext {
         let options = pipeline_options(app_config, region);
         let post_process_summary = post_process_exported_files(
             &options,
+            &job.payload_export.export_root,
             &job.payload_export.export_path,
             job.payload_export.native_scoped_post_process,
             &job.payload_export.native_written_files,

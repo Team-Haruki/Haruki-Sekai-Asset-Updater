@@ -2,7 +2,10 @@
 
 use tempfile::tempdir;
 
-use crate::{ImageEncodingOptions as ImageBackendConfig, ImageFormat as ImageOutputFormat};
+use crate::{
+    ImageEncodingOptions as ImageBackendConfig, ImageFormat as ImageOutputFormat, ImageRule,
+    WebpEncoding,
+};
 
 use super::super::images::{
     convert_image_to_png, convert_native_surrogate_images_to_png, decode_image_payload_bytes,
@@ -17,7 +20,7 @@ use super::super::types::{
 use super::support::*;
 
 #[test]
-fn png_to_webp_uses_pure_rust_encoder() {
+fn png_files_are_converted_to_webp() {
     let dir = tempdir().unwrap();
     let png = dir.path().join("sample.png");
     let image = image::RgbaImage::from_pixel(2, 3, image::Rgba([255, 0, 0, 255]));
@@ -29,6 +32,7 @@ fn png_to_webp_uses_pure_rust_encoder() {
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let generated = runtime
         .block_on(handle_png_conversion(
+            dir.path(),
             dir.path(),
             &[],
             &region,
@@ -47,6 +51,143 @@ fn png_to_webp_uses_pure_rust_encoder() {
     let decoded = image::ImageReader::open(&webp).unwrap().decode().unwrap();
     assert_eq!(decoded.width(), 2);
     assert_eq!(decoded.height(), 3);
+}
+
+/// Transparent on the left, a gradient on the right.
+fn picture() -> image::RgbaImage {
+    image::RgbaImage::from_fn(64, 64, |x, y| {
+        let alpha = if x < 32 { 0 } else { 255 };
+        image::Rgba([(x * 4) as u8, (y * 4) as u8, 90, alpha])
+    })
+}
+
+fn rule(pattern: &str, formats: &[ImageOutputFormat], webp: WebpEncoding) -> ImageRule {
+    ImageRule {
+        pattern: regex::Regex::new(pattern).unwrap(),
+        formats: formats.to_vec(),
+        webp,
+    }
+}
+
+#[test]
+fn webp_is_lossless_or_smaller() {
+    let image = image::DynamicImage::ImageRgba8(picture());
+    let encode = |webp| {
+        let backend = ImageBackendConfig {
+            webp,
+            ..Default::default()
+        };
+        let target = std::path::Path::new("a.webp");
+        encode_dynamic_image(&image, target, ImageOutputFormat::Webp, &backend).unwrap()
+    };
+    let decode = |bytes: &[u8]| image::load_from_memory(bytes).unwrap().to_rgba8();
+
+    // Also what a transparent pixel hides.
+    assert_eq!(decode(&encode(WebpEncoding::Lossless)), picture());
+
+    let good = encode(WebpEncoding::Lossy { quality: 90 });
+    let small = encode(WebpEncoding::Lossy { quality: 10 });
+    assert!(small.len() < good.len());
+    let decoded = decode(&good);
+    for (x, y, pixel) in picture().enumerate_pixels() {
+        let theirs = decoded.get_pixel(x, y);
+        assert_eq!(theirs[3], pixel[3]);
+        let is_close = (0..3).all(|channel| theirs[channel].abs_diff(pixel[channel]) < 40);
+        assert!(pixel[3] == 0 || is_close, "{theirs:?} for {pixel:?}");
+    }
+
+    // One pixel more than libwebp takes.
+    let wide = image::RgbaImage::from_pixel(16384, 1, image::Rgba([1, 2, 3, 0]));
+    let wide = image::DynamicImage::ImageRgba8(wide);
+    for webp in [WebpEncoding::Lossless, WebpEncoding::Lossy { quality: 85 }] {
+        let backend = ImageBackendConfig {
+            webp,
+            ..Default::default()
+        };
+        let target = std::path::Path::new("wide.webp");
+        let encoded = encode_dynamic_image(&wide, target, ImageOutputFormat::Webp, &backend);
+        // The decoder of the `image` crate reads this width as 0.
+        let decoded = webp::Decoder::new(&encoded.unwrap()).decode().unwrap();
+        assert_eq!((decoded.width(), decoded.height()), (16384, 1));
+        assert_eq!(&*decoded, wide.as_bytes());
+    }
+
+    let empty = image::DynamicImage::ImageRgba8(image::RgbaImage::new(0, 0));
+    let target = std::path::Path::new("empty.webp");
+    let backend = ImageBackendConfig::default();
+    let error = encode_dynamic_image(&empty, target, ImageOutputFormat::Webp, &backend);
+    assert!(error.unwrap_err().to_string().contains("empty.webp"));
+}
+
+#[test]
+fn the_first_matching_rule_decides_about_an_image() {
+    let (png, webp) = (ImageOutputFormat::Png, ImageOutputFormat::Webp);
+    let lossy = WebpEncoding::Lossy { quality: 85 };
+    let mut images = processing_pipeline_options().region.export.images;
+    images.rules = vec![
+        rule(
+            "^startapp/thumbnail/costume/[^/]+$",
+            &[png, webp, webp],
+            lossy,
+        ),
+        rule("^startapp/", &[webp], WebpEncoding::Lossless),
+    ];
+    let root = std::path::Path::new("out/jp-assets");
+    let outputs = |path: &str| {
+        let encoding = ImageBackendConfig::default();
+        let (formats, encoding) = images.outputs_for(root, &root.join(path), &encoding);
+        (formats, encoding.webp)
+    };
+    let thumbnail = outputs("startapp/thumbnail/costume/body_01.png");
+    assert_eq!(thumbnail, (vec![png, webp], lossy));
+    let other = outputs("startapp/thumbnail/chara/01.png");
+    assert_eq!(other, (vec![webp], WebpEncoding::Lossless));
+    // The directory above the region's is not part of the path.
+    assert_eq!(outputs("jp-assets/startapp/a.png").0, [png]);
+}
+
+#[test]
+fn rules_apply_to_png_files_that_other_steps_left() {
+    let dir = tempdir().unwrap();
+    let path = |name: &str| dir.path().join(name);
+    for folder in ["thumbnail", "card"] {
+        std::fs::create_dir(path(folder)).unwrap();
+    }
+    for name in ["thumbnail/a.png", "thumbnail/b.png", "card/a.png"] {
+        picture().save(path(name)).unwrap();
+    }
+    // The export has already written both files of this one.
+    std::fs::write(path("thumbnail/b.webp"), b"written").unwrap();
+    let mut region = processing_pipeline_options().region;
+    let (png, webp) = (ImageOutputFormat::Png, ImageOutputFormat::Webp);
+    region.export.images.rules = vec![
+        rule("^thumbnail/", &[png, webp], WebpEncoding::Lossless),
+        rule("^card/", &[webp], WebpEncoding::Lossless),
+    ];
+    let exported = [
+        "thumbnail/a.png",
+        "thumbnail/b.png",
+        "thumbnail/b.webp",
+        "card/a.png",
+    ];
+    let mut generated = tokio::runtime::Runtime::new()
+        .unwrap()
+        .block_on(handle_png_conversion(
+            dir.path(),
+            &path("card"),
+            &exported.map(path),
+            &region,
+            &ImageBackendConfig::default(),
+            2,
+            2,
+            true,
+        ))
+        .unwrap();
+    generated.sort();
+
+    assert_eq!(generated, [path("card/a.webp"), path("thumbnail/a.webp")]);
+    assert!(path("thumbnail/a.png").exists() && !path("card/a.png").exists());
+    assert_eq!(std::fs::read(path("thumbnail/b.webp")).unwrap(), b"written");
 }
 
 #[test]
@@ -282,6 +423,7 @@ fn image_conversion_reports_invalid_inputs_and_handles_empty_work() {
     let generated = tokio::runtime::Runtime::new()
         .unwrap()
         .block_on(handle_png_conversion(
+            dir.path(),
             dir.path(),
             &[],
             &region,

@@ -5,8 +5,10 @@
 //! [`cut_character_files`] splits them by character. The rows are passed on as
 //! they are; Nuverse regions keep a costume's name, character and dates in
 //! `costume3dGroups` and its colour's name in `costume3dColors`, and get them
-//! put back first.
+//! put back first. The same rows also go into a smaller file, in columns and
+//! without the fields that no viewer reads (see `compact_table`).
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write;
 use std::sync::LazyLock;
@@ -17,8 +19,10 @@ use serde::de::{DeserializeOwned, IgnoredAny};
 use serde::{Deserialize, Serialize};
 use sonic_rs::{JsonValueTrait, LazyValue};
 
+use crate::core::compact_table::{array, compact_table};
+
 /// Bumped when the output for unchanged tables changes.
-pub(crate) const RULES_VERSION: u32 = 1;
+pub(crate) const RULES_VERSION: u32 = 2;
 
 /// The region whose costumes and dates the others are compared with.
 pub(crate) const REFERENCE_REGION: &str = "jp";
@@ -58,6 +62,36 @@ const CHARACTER_TABLES: [&str; 3] = [
     "character3ds",
     "costume3dModelNotAvailablePatterns",
     "costume3dModelDefaultHairs",
+];
+
+/// What a viewer reads of the two tables that make up most of a file. The other
+/// tables are small enough to go into the compact files whole.
+const COMPACT_FIELDS: [(&str, &[&str]); 2] = [
+    (
+        "costume3ds",
+        &[
+            "id",
+            "costume3dGroupId",
+            "name",
+            "partType",
+            "colorId",
+            "colorName",
+            "characterId",
+            "assetbundleName",
+        ],
+    ),
+    (
+        "costume3dModels",
+        &[
+            "costume3dId",
+            "unit",
+            "part",
+            "headCostume3dAssetbundleType",
+            "assetbundleName",
+            "colorAssetbundleName",
+            "thumbnailAssetbundleName",
+        ],
+    ),
 ];
 
 /// Not every region has these.
@@ -853,27 +887,35 @@ fn rows_with_text<'a, T: DeserializeOwned>(
     Ok(rows.into_iter().zip(text).collect())
 }
 
-fn json_array<'a>(rows: impl Iterator<Item = &'a str>) -> String {
-    let mut array = String::from("[");
-    for (index, row) in rows.enumerate() {
-        if index > 0 {
-            array.push(',');
-        }
-        array.push_str(row);
-    }
-    array.push(']');
-    array
+/// A character's rows, as JSON.
+pub(crate) struct CharacterFile {
+    /// `{"version": .., "<table>": [rows]}`.
+    pub(crate) rows: Vec<u8>,
+    /// `{"<table>": <columns>}`. Without the version, which changes more often
+    /// than a character's rows do.
+    pub(crate) compact: Vec<u8>,
 }
 
-/// Cuts a region's tables into one JSON document per character, by character
-/// id. `regions` holds the costumes of the regions to compare with.
+fn compact(table: &str, rows: &[Cow<str>]) -> Result<String, CostumeMasterError> {
+    let fields = COMPACT_FIELDS.iter().find(|(name, _)| *name == table);
+    let rows = rows.iter().map(AsRef::as_ref);
+    let columns = compact_table(rows, fields.map(|(_, fields)| *fields));
+    let columns = columns.map_err(|error| CostumeMasterError {
+        table: table.to_string(),
+        message: error.to_string(),
+    })?;
+    Ok(format!("\"{table}\":{columns}"))
+}
+
+/// Cuts a region's tables into one file per character, by character id.
+/// `regions` holds the costumes of the regions to compare with.
 pub(crate) fn cut_character_files(
     region: &str,
     data_version: &str,
     tables: &MasterTables,
     regions: &BTreeMap<String, RegionCostumes>,
     now: i64,
-) -> Result<BTreeMap<i64, Vec<u8>>, CostumeMasterError> {
+) -> Result<BTreeMap<i64, CharacterFile>, CostumeMasterError> {
     let encode = |error: sonic_rs::Error| CostumeMasterError {
         table: "costume3dSources".to_string(),
         message: error.to_string(),
@@ -885,10 +927,14 @@ pub(crate) fn cut_character_files(
     let excluded = rows_with_text::<HeadRow>(tables, "costume3dModelNotAvailablePatterns")?;
     let hairs = rows_with_text::<HeadRow>(tables, "costume3dModelDefaultHairs")?;
     let mut shared = String::new();
+    let mut shared_columns = Vec::new();
     for table in SHARED_TABLES {
         let text = String::from_utf8_lossy(tables.raw(table));
         // Writing to a string does not fail.
         let _ = write!(shared, "\"{table}\":{text},");
+        let rows: Vec<LazyValue> = parse(table, tables.raw(table))?;
+        let rows: Vec<_> = rows.iter().map(LazyValue::as_raw_cow).collect();
+        shared_columns.push(compact(table, &rows)?);
     }
 
     let mut files = BTreeMap::new();
@@ -915,11 +961,12 @@ pub(crate) fn cut_character_files(
             .filter(|row| row.character_id == Some(character));
         wanted.extend(own.map(|row| row.id));
         let is_wanted = |id: Option<i64>| id.is_some_and(|id| wanted.contains(&id));
-        let heads = |rows: &[(HeadRow, LazyValue)]| {
+        let heads = |rows: &[(HeadRow, LazyValue)]| -> Vec<Cow<str>> {
             let rows = rows
                 .iter()
                 .filter(|(row, _)| is_wanted(row.head_costume3d_id));
-            json_array(rows.map(|(_, text)| text.as_raw_str()))
+            rows.map(|(_, text)| Cow::Owned(text.as_raw_str().to_string()))
+                .collect()
         };
 
         let worn: Vec<_> = costumes
@@ -928,43 +975,51 @@ pub(crate) fn cut_character_files(
             .zip(&costumes.text)
             .filter(|(row, _)| wanted.contains(&row.id))
             .collect();
-        let origins: Vec<_> = worn
+        let origins = worn.iter().filter_map(|(row, _)| sources.get(&row.id));
+        let origins = origins.map(|origin| sonic_rs::to_string(origin).map(Cow::Owned));
+        let worn_models = models
             .iter()
-            .filter_map(|(row, _)| sources.get(&row.id))
-            .collect();
-        let parts = [
+            .filter(|(model, _)| is_wanted(model.costume3d_id));
+        let parts: [(&str, Vec<Cow<str>>); 6] = [
             (
                 "character3ds",
-                json_array(own_presets.iter().map(|(_, text)| text.as_raw_str())),
+                own_presets
+                    .iter()
+                    .map(|(_, text)| text.as_raw_cow())
+                    .collect(),
             ),
             (
                 "costume3ds",
-                json_array(worn.iter().map(|(_, text)| text.as_str())),
+                worn.iter()
+                    .map(|(_, text)| Cow::Borrowed(text.as_str()))
+                    .collect(),
             ),
             (
                 "costume3dModels",
-                json_array(
-                    models
-                        .iter()
-                        .filter(|(model, _)| is_wanted(model.costume3d_id))
-                        .map(|(_, text)| text.as_raw_str()),
-                ),
+                worn_models.map(|(_, text)| text.as_raw_cow()).collect(),
             ),
             ("costume3dModelNotAvailablePatterns", heads(&excluded)),
             ("costume3dModelDefaultHairs", heads(&hairs)),
             (
                 "costume3dSources",
-                sonic_rs::to_string(&origins).map_err(encode)?,
+                origins.collect::<Result<_, _>>().map_err(encode)?,
             ),
         ];
         let version = sonic_rs::to_string(data_version).map_err(encode)?;
         let mut file = format!("{{\"version\":{version},{shared}");
+        let mut columns = shared_columns.clone();
         for (index, (name, rows)) in parts.iter().enumerate() {
             let separator = if index > 0 { "," } else { "" };
-            let _ = write!(file, "{separator}\"{name}\":{rows}");
+            let text = array(rows.iter().map(AsRef::as_ref));
+            let _ = write!(file, "{separator}\"{name}\":{text}");
+            columns.push(compact(name, rows)?);
         }
         file.push('}');
-        files.insert(character, file.into_bytes());
+        let file = CharacterFile {
+            rows: file.into_bytes(),
+            compact: format!("{{{}}}", columns.join(",")).into_bytes(),
+        };
+        files.insert(character, file);
     }
     Ok(files)
 }
@@ -994,10 +1049,7 @@ mod tests {
             format!(r#"{{"id":1, "costume3dId":{id}, "assetbundleName":"{bundle}"}}"#)
         });
         let rows: Vec<_> = rows.collect();
-        (
-            "costume3dModels",
-            json_array(rows.iter().map(String::as_str)),
-        )
+        ("costume3dModels", array(rows.iter().map(String::as_str)))
     }
 
     /// One body row of character 1.
@@ -1008,7 +1060,7 @@ mod tests {
     }
 
     fn costumes(rows: &[String]) -> (&'static str, String) {
-        ("costume3ds", json_array(rows.iter().map(String::as_str)))
+        ("costume3ds", array(rows.iter().map(String::as_str)))
     }
 
     fn cut(
@@ -1024,8 +1076,54 @@ mod tests {
         cut_character_files(region, "7.2.0", tables, &regions.collect(), NOW)
             .unwrap()
             .into_iter()
-            .map(|(character, file)| (character, sonic_rs::from_slice(&file).unwrap()))
+            .map(|(character, file)| (character, sonic_rs::from_slice(&file.rows).unwrap()))
             .collect()
+    }
+
+    #[test]
+    fn a_compact_file_has_the_same_rows_in_columns() {
+        let rows: Vec<_> = [10, 11, 13, 14]
+            .map(|id| costume(id, id / 2, r#","colorName":"Red","seq":7"#))
+            .into();
+        let tables = tables(&[
+            costumes(&rows),
+            models(&[(10, "body_a"), (11, "body_b"), (13, "body_c")]),
+            ("gameCharacters", r#"[{"id":1},{"id":2}]"#.to_string()),
+        ]);
+        let regions = BTreeMap::from([(
+            REFERENCE_REGION.to_string(),
+            RegionCostumes::read(REFERENCE_REGION, &tables).unwrap(),
+        )]);
+        let files = cut_character_files("jp", "7.2.0", &tables, &regions, NOW).unwrap();
+        let file: Value = sonic_rs::from_slice(&files[&1].compact).unwrap();
+        let text = |value: &Value| sonic_rs::to_string(value).unwrap();
+
+        // Without the version, and without the fields that nobody reads.
+        assert!(file.get("version").is_none());
+        assert_eq!(
+            text(&file["costume3ds"]),
+            concat!(
+                r#"{"__ENUM__":{"partType":["body"],"colorName":["Red"]},"#,
+                r#""__DELTA__":{"id":true},"id":[10,1,2,1],"costume3dGroupId":[5,5,6,7],"#,
+                r#""characterId":[1,1,1,1],"partType":[0,0,0,0],"colorId":[1,1,1,1],"#,
+                r#""name":["\"C\" 10","\"C\" 11","\"C\" 13","\"C\" 14"],"colorName":[0,0,0,0]}"#
+            )
+        );
+        assert_eq!(
+            text(&file["costume3dModels"]),
+            concat!(
+                r#"{"__ENUM__":{},"__DELTA__":{"costume3dId":true},"costume3dId":[10,1,2],"#,
+                r#""assetbundleName":["body_a","body_b","body_c"]}"#
+            )
+        );
+        assert_eq!(
+            text(&file["gameCharacters"]),
+            r#"{"__ENUM__":{},"id":[1,2]}"#
+        );
+        assert_eq!(text(&file["character3ds"]), "[]");
+        assert!(file["costume3dSources"]["costume3dId"].is_array());
+        let other: Value = sonic_rs::from_slice(&files[&2].compact).unwrap();
+        assert_eq!(text(&other["costume3ds"]), "[]");
     }
 
     /// The origins in a file, by costume, without the costume's id.
@@ -1061,7 +1159,7 @@ mod tests {
         ];
         [
             ("gameCharacters", r#"[{"id":1},{"id":2}]"#.to_string()),
-            ("cards", json_array(cards.iter().map(String::as_str))),
+            ("cards", array(cards.iter().map(String::as_str))),
             (
                 "cardSupplies",
                 r#"[{"id":1,"cardSupplyType":"normal"},{"id":2,"cardSupplyType":"term_limited"}]"#
@@ -1092,7 +1190,7 @@ mod tests {
             r#"{"resourceType":"costume_3d"}"#.to_string(),
             r#"{"resourceType":"jewel","resourceId":26}"#.to_string(),
         ];
-        let details = json_array(details.iter().map(String::as_str));
+        let details = array(details.iter().map(String::as_str));
         let mut rows = cards().to_vec();
         rows.extend([
             costumes(&[

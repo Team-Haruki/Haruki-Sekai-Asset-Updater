@@ -270,6 +270,30 @@ fn native_image_object_payload_is_encoded_and_written_during_export() {
     path_state.image_encode.merge_into(&mut phase_ms);
     assert_eq!(phase_ms.get("image_encode.count"), Some(&1));
     assert_eq!(phase_ms.get("image_encode.format.png"), Some(&1));
+
+    // The manifest names the file that is there, not the PNG file asked for.
+    let mut region = region.clone();
+    region.export.images.formats = vec![ImageOutputFormat::Webp];
+    let options = NativeObjectExportOptions {
+        region: &region,
+        ..options
+    };
+    let mut path_state = NativeSemanticExportPathState::default();
+    write_native_object_payload(&options, &mut path_state, &asset, &read_output).unwrap();
+    let manifest =
+        fs::read_to_string(dir.path().join(".assetstudio-export-manifest.jsonl")).unwrap();
+    let paths: Vec<_> = manifest
+        .lines()
+        .map(|line| sonic_rs::from_str::<sonic_rs::Value>(line).unwrap())
+        .map(|entry| {
+            entry
+                .get("path")
+                .and_then(|path| path.as_str().map(str::to_string))
+        })
+        .collect();
+    let folder = "character/member/test";
+    let expected = ["png", "webp"].map(|format| Some(format!("{folder}/normal.{format}")));
+    assert_eq!(paths, expected);
 }
 
 #[test]

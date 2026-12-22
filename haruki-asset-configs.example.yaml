@@ -42,7 +42,8 @@ backends:
   image:
     backend: "rust"
     png_compression: "fast" # fast | default | best
-    webp_lossless: true
+    webp_lossless: true # false = lossy, with webp_quality
+    webp_quality: 85 # 1-100
     jpeg_quality: 95
   asset_studio:
     read_batch_size: 64 # direct unity-rs object-read chunk size
@@ -174,6 +175,10 @@ regions:
         decode: true
       images:
         formats: ["png"] # png | jpg | webp
+        # rules: # the first match decides; see "Image rules" in the README
+        #   - pattern: "^(startapp/)?thumbnail/costume/" # path below the region's directory, without extension
+        #     formats: ["png", "webp"] # default: the region's
+        #     webp_quality: 85 # lossy; or webp_lossless: true
       video:
         formats: ["mp4"] # m2v | mp4
         direct_mp4: true

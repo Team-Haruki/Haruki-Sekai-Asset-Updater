@@ -9,7 +9,7 @@ use image::ImageReader;
 
 use crate::{
     ExportPipelineError, ImageEncodingOptions as ImageBackendConfig,
-    PipelineRegionOptions as RegionConfig,
+    ImageFormat as ImageOutputFormat, PipelineRegionOptions as RegionConfig,
 };
 
 use super::super::images::{
@@ -44,18 +44,17 @@ pub(crate) fn write_native_image_payload_final_files_now(
     image_encode: &NativeImageEncodeSettings,
 ) -> Result<Vec<PathBuf>, ExportPipelineError> {
     let started = Instant::now();
+    let (formats, backend) = image_encode.outputs_for(target, region);
     let written = write_native_image_payload_final_files_with_limits(
         target,
         payload,
-        region,
-        &image_encode.backend,
+        &formats,
+        &backend,
         &path_state.registry,
         image_encode.cpu_budget,
         image_encode.memory_limit_bytes,
     )?;
-    path_state
-        .image_encode
-        .record(&region.export.images.output_formats(), started);
+    path_state.image_encode.record(&formats, started);
     Ok(written)
 }
 
@@ -125,7 +124,7 @@ pub(super) fn image_payload_scratch_bytes(
 pub(super) fn write_native_image_payload_final_files_with_limits(
     target: &Path,
     payload: &[u8],
-    region: &RegionConfig,
+    formats: &[ImageOutputFormat],
     image_backend: &ImageBackendConfig,
     path_registry: &NativeSemanticExportPathRegistry,
     cpu_budget: Option<usize>,
@@ -140,7 +139,7 @@ pub(super) fn write_native_image_payload_final_files_with_limits(
         .transpose()?;
     encode_image_outputs(
         target,
-        region,
+        formats,
         image_backend,
         path_registry,
         cpu_budget,
@@ -149,24 +148,23 @@ pub(super) fn write_native_image_payload_final_files_with_limits(
     )
 }
 
-/// Encodes one decoded image into every configured output format.
+/// Encodes one decoded image into every one of `formats`.
 ///
 /// Takes either an RGBA view or the original bytes: a texture arrives already
 /// decoded, while other image kinds still need `image` to parse them.
 pub(super) fn encode_image_outputs(
     target: &Path,
-    region: &RegionConfig,
+    formats: &[ImageOutputFormat],
     image_backend: &ImageBackendConfig,
     path_registry: &NativeSemanticExportPathRegistry,
     cpu_budget: Option<usize>,
     raw_rgba: Option<&NativeRgbaIr<'_>>,
     payload: &[u8],
 ) -> Result<Vec<PathBuf>, ExportPipelineError> {
-    let formats = region.export.images.output_formats();
     let mut image: Option<image::DynamicImage> = None;
     let mut written_files = Vec::with_capacity(formats.len());
 
-    for format in formats {
+    for &format in formats {
         let output = image_output_file_for_format(target, format);
         let bytes = {
             let _cpu_permit = cpu_budget
@@ -218,18 +216,17 @@ pub(crate) fn write_native_image_surface_final_files_now(
         height_usize: surface.height as usize,
         pixels: &surface.pixels,
     };
+    let (formats, backend) = image_encode.outputs_for(target, region);
     let written = encode_image_outputs(
         target,
-        region,
-        &image_encode.backend,
+        &formats,
+        &backend,
         &path_state.registry,
         image_encode.cpu_budget,
         Some(&raw_rgba),
         &[],
     )?;
-    path_state
-        .image_encode
-        .record(&region.export.images.output_formats(), started);
+    path_state.image_encode.record(&formats, started);
     Ok(written)
 }
 
@@ -244,7 +241,7 @@ pub(super) fn write_native_image_payload_final_files_with_registry(
     write_native_image_payload_final_files_with_limits(
         target,
         payload,
-        region,
+        &region.export.images.output_formats(),
         image_backend,
         path_registry,
         None,

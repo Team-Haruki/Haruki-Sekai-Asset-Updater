@@ -1,16 +1,21 @@
 //! Converts Haruki's service configuration into the narrow shared pipeline view.
 
+use std::collections::HashMap;
+use std::sync::{LazyLock, Mutex, PoisonError};
+
+use regex::Regex;
+
 use crate::core::config::{
-    AppConfig, AudioOutputFormat, ImageOutputFormat, ImagePngCompression, MediaBackend,
-    RegionConfig, VideoOutputFormat,
+    AppConfig, AudioOutputFormat, ImageBackendConfig, ImageExportConfig, ImageOutputFormat,
+    ImagePngCompression, ImageRuleConfig, MediaBackend, RegionConfig, VideoOutputFormat,
 };
 use sekai_asset_pipeline::{
     AcbExportOptions, AssetStudioOptions, AudioExportOptions, AudioFormat, BackendsOptions,
     ConcurrencyOptions, CpuResourceOptions, CpuThrottleOptions, ExecutionOptions, HcaExportOptions,
-    ImageEncodingOptions, ImageExportOptions, ImageFormat, MediaBackend as PipelineMediaBackend,
-    MediaOptions, MemoryResourceOptions, PipelineOptions, PipelineRegionOptions, PngCompression,
-    RegionExportOptions, RegionRuntimeOptions, ResourceOptions, RetryOptions, UsmExportOptions,
-    VideoExportOptions, VideoFormat,
+    ImageEncodingOptions, ImageExportOptions, ImageFormat, ImageRule,
+    MediaBackend as PipelineMediaBackend, MediaOptions, MemoryResourceOptions, PipelineOptions,
+    PipelineRegionOptions, PngCompression, RegionExportOptions, RegionRuntimeOptions,
+    ResourceOptions, RetryOptions, UsmExportOptions, VideoExportOptions, VideoFormat, WebpEncoding,
 };
 
 pub fn pipeline_options(app_config: &AppConfig, region: &RegionConfig) -> PipelineOptions {
@@ -28,7 +33,7 @@ pub fn pipeline_options(app_config: &AppConfig, region: &RegionConfig) -> Pipeli
             },
             image: ImageEncodingOptions {
                 png_compression: map_png_compression(app_config.backends.image.png_compression),
-                webp_lossless: app_config.backends.image.webp_lossless,
+                webp: webp_encoding(&app_config.backends.image, None),
                 jpeg_quality: app_config.backends.image.jpeg_quality,
             },
         },
@@ -90,6 +95,7 @@ pub fn pipeline_options(app_config: &AppConfig, region: &RegionConfig) -> Pipeli
                         .into_iter()
                         .map(map_image_format)
                         .collect(),
+                    rules: image_rules(&app_config.backends.image, &region.export.images),
                 },
                 video: VideoExportOptions {
                     formats: region
@@ -131,6 +137,45 @@ fn map_png_compression(value: ImagePngCompression) -> PngCompression {
     }
 }
 
+fn webp_encoding(backend: &ImageBackendConfig, rule: Option<&ImageRuleConfig>) -> WebpEncoding {
+    let quality = rule.and_then(|rule| rule.webp_quality);
+    let is_lossless = rule
+        .and_then(|rule| rule.webp_lossless)
+        .unwrap_or(quality.is_none() && backend.webp_lossless);
+    if is_lossless {
+        WebpEncoding::Lossless
+    } else {
+        let quality = quality.unwrap_or(backend.webp_quality);
+        WebpEncoding::Lossy { quality }
+    }
+}
+
+fn image_rules(backend: &ImageBackendConfig, images: &ImageExportConfig) -> Vec<ImageRule> {
+    let rules = images.rules.iter().filter_map(|rule| {
+        let formats = rule.output_formats(images).into_iter();
+        Some(ImageRule {
+            pattern: compiled(&rule.pattern)?,
+            formats: formats.map(map_image_format).collect(),
+            webp: webp_encoding(backend, Some(rule)),
+        })
+    });
+    rules.collect()
+}
+
+/// The options are made for every bundle, so a pattern is compiled only once.
+/// `None` for one that the validation has refused.
+fn compiled(pattern: &str) -> Option<Regex> {
+    static PATTERNS: LazyLock<Mutex<HashMap<String, Regex>>> = LazyLock::new(Mutex::default);
+
+    let mut patterns = PATTERNS.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(regex) = patterns.get(pattern) {
+        return Some(regex.clone());
+    }
+    let regex = Regex::new(pattern).ok()?;
+    patterns.insert(pattern.to_string(), regex.clone());
+    Some(regex)
+}
+
 fn map_image_format(value: ImageOutputFormat) -> ImageFormat {
     match value {
         ImageOutputFormat::Png => ImageFormat::Png,
@@ -158,7 +203,7 @@ fn map_audio_format(value: AudioOutputFormat) -> AudioFormat {
 mod tests {
     use super::pipeline_options;
     use crate::core::config::{AppConfig, ImageOutputFormat, RegionConfig};
-    use sekai_asset_pipeline::ImageFormat;
+    use sekai_asset_pipeline::{ImageFormat, WebpEncoding};
 
     #[test]
     fn projection_keeps_only_effective_pipeline_values() {
@@ -176,5 +221,53 @@ mod tests {
             options.region.export.images.output_formats(),
             vec![ImageFormat::Webp]
         );
+    }
+
+    #[test]
+    fn image_rules_override_the_formats_and_the_webp_encoding() {
+        let mut app_config = AppConfig::default();
+        let mut region = RegionConfig::default();
+        region.export.images = yaml_serde::from_str(
+            "
+            formats: [png]
+            rules:
+              - {pattern: ^lossy$, formats: [png, webp, webp], webp_quality: 60}
+              - {pattern: ^default$, formats: [webp]}
+              - {pattern: ^lossless$, formats: [webp], webp_lossless: true}
+              - {pattern: '('}
+            ",
+        )
+        .unwrap();
+        let rules = |app_config: &AppConfig| {
+            let rules = pipeline_options(app_config, &region)
+                .region
+                .export
+                .images
+                .rules;
+            let rules = rules.into_iter();
+            rules
+                .map(|rule| (rule.pattern.to_string(), rule.formats, rule.webp))
+                .collect::<Vec<_>>()
+        };
+        let rule = |pattern: &str, formats: &[ImageFormat], webp| {
+            (pattern.to_string(), formats.to_vec(), webp)
+        };
+        let (webp, png) = (ImageFormat::Webp, ImageFormat::Png);
+        let lossy = |quality| WebpEncoding::Lossy { quality };
+        let first = rule("^lossy$", &[png, webp], lossy(60));
+        let last = rule("^lossless$", &[webp], WebpEncoding::Lossless);
+        let expected = |default| {
+            [
+                first.clone(),
+                rule("^default$", &[webp], default),
+                last.clone(),
+            ]
+        };
+        assert_eq!(rules(&app_config), expected(WebpEncoding::Lossless));
+
+        app_config.backends.image.webp_lossless = false;
+        assert_eq!(rules(&app_config), expected(lossy(85)));
+        let options = pipeline_options(&app_config, &region);
+        assert_eq!(options.backends.image.webp, lossy(85));
     }
 }

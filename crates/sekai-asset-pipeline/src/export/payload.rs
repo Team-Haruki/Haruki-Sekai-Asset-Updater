@@ -74,10 +74,10 @@ pub(super) fn write_native_object_payload(
         options.region,
         options.image_encode,
     )?;
-    let manifest_target = if payload_kind == "image_bmp" || payload_kind == "image_raw_rgba" {
-        native_image_surrogate_public_target(&target, options.region)
-    } else {
-        target.clone()
+    // An image is written in the formats of its rule, not under the target's name.
+    let manifest_target = match (payload_kind, written_files.first()) {
+        ("image_bmp" | "image_raw_rgba", Some(image)) => image.clone(),
+        _ => target.clone(),
     };
     let manifest_written_files = written_files.clone();
     path_state.written_files.extend(written_files);
@@ -205,7 +205,7 @@ fn write_native_payload_manifest(
     let payload_kind = read_output.response.payload_kind.as_deref().unwrap_or("");
     if payload_kind.starts_with("image_array_bundle_") {
         for written_file in written_files {
-            let target = native_image_surrogate_public_target(&written_file, region);
+            let target = native_image_surrogate_public_target(output_dir, &written_file, region);
             write_assetstudio_export_manifest_entry(output_dir, &target, asset, read_output)?;
         }
         return Ok(());

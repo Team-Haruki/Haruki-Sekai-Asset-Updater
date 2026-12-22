@@ -297,7 +297,8 @@ impl CostumeMasterSync {
         let mut stale = Vec::new();
         for (region, dir) in self.config.catalog_dirs() {
             let fingerprint = fingerprint(region, dir, manifests)?;
-            if done.get(region) != Some(&fingerprint) || !characters_dir(dir).is_dir() {
+            let is_there = dir.join(CHARACTERS_DIR).is_dir() && dir.join(COMPACT_DIR).is_dir();
+            if done.get(region) != Some(&fingerprint) || !is_there {
                 stale.push((region.to_string(), dir.to_path_buf()));
             }
             wanted.insert(region.to_string(), fingerprint);
@@ -417,9 +418,10 @@ fn save_table(path: &Path, body: &[u8]) -> Result<(), String> {
     .map_err(|error| error.to_string())
 }
 
-fn characters_dir(catalog_dir: &Path) -> PathBuf {
-    catalog_dir.join("master").join("characters")
-}
+/// In a region's catalogue directory: a file per character.
+const CHARACTERS_DIR: &str = "master/characters/";
+/// The same in columns, which `current.json` points to.
+const COMPACT_DIR: &str = "master/compact/";
 
 /// Everything a region's files are made from.
 fn fingerprint(region: &str, dir: &Path, manifests: &Manifests) -> Result<String, String> {
@@ -482,8 +484,11 @@ fn cut_regions(
             .map_err(|error| format!("{region}: {error}"))?;
         let count = files.len();
         for (character, file) in files {
-            let path = characters_dir(dir).join(format!("{character}.json"));
-            publish_file(&path, &file).map_err(|error| error.to_string())?;
+            let name = format!("{character}.json");
+            for (folder, bytes) in [(CHARACTERS_DIR, file.rows), (COMPACT_DIR, file.compact)] {
+                publish_file(&dir.join(folder).join(&name), &bytes)
+                    .map_err(|error| error.to_string())?;
+            }
         }
         info!(
             region = %region,
@@ -513,6 +518,7 @@ fn publish_versions(
     update_current(dir, |current| {
         current.data_version = Some(manifest.data_version.clone());
         current.app_hash = manifest.app_hash.clone();
+        current.compact_master = Some(COMPACT_DIR.to_string());
         if !is_nuverse {
             current.app_version = manifest.app_version.clone();
         }
@@ -689,9 +695,11 @@ mod tests {
             GzDecoder::new(copy).read_to_end(&mut unzipped).unwrap();
             assert_eq!(unzipped, json);
             let file: sonic_rs::Value = sonic_rs::from_slice(&json).unwrap();
-            sonic_rs::JsonValueTrait::as_str(&file["costume3ds"][0]["name"])
-                .unwrap()
-                .to_string()
+            let name = sonic_rs::JsonValueTrait::as_str(&file["costume3ds"][0]["name"]).unwrap();
+            let compact = self.dir.path().join(region).join("master/compact/1.json");
+            let compact = std::fs::read_to_string(compact).unwrap();
+            assert!(compact.contains(&format!(r#""name":["{name}"]"#)));
+            name.to_string()
         }
 
         fn current(&self, region: &str) -> PublishedCatalog {
@@ -740,6 +748,7 @@ mod tests {
         assert_eq!(jp.app_hash.as_deref(), Some("app-hash"));
         assert_eq!(jp.app_version.as_deref(), Some("7.0.0"));
         assert_eq!(jp.asset_version, "1");
+        assert_eq!(jp.compact_master.as_deref(), Some("master/compact/"));
         // A Nuverse catalogue keeps the app version it was fetched with.
         let tw = fx.current("tw");
         assert_eq!(tw.data_version.as_deref(), Some("2"));
