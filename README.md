@@ -289,8 +289,8 @@ the decrypted catalogue as `catalogs/<asset version>.msgpack` and names it in
 selected bundle could not be downloaded, both stay as they were; a failure in the
 ordinary export does not hold them back. A catalogue can name a bundle that the
 CDN does not have. When the CDN refuses a bundle with 403 or 404 but still serves
-another one, the catalogue is published without it, `missing` in `current.json`
-names it, and every job asks for it again. The directory holds one version of
+another one, the catalogue is published without it. `missing` in `current.json`
+names it if it is not on disk, and every job asks for it again. The directory holds one version of
 each bundle, not a snapshot per catalogue, so during a job some files are already
 newer than the published catalogue.
 

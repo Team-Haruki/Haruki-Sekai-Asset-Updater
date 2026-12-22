@@ -80,10 +80,10 @@ pub(super) struct RawBundleLedger {
     /// written. The catalogue is published only when none are.
     selected: AtomicUsize,
     outstanding: AtomicUsize,
-    /// A bundle the CDN serves, to tell one it does not have from a client it
-    /// refuses.
-    served: Mutex<Option<DownloadTask>>,
-    /// Selected bundles that this run found missing from the CDN.
+    /// A few bundles of the catalogue to ask the CDN for, to tell a bundle it
+    /// does not have from a client it refuses.
+    witnesses: Mutex<Vec<DownloadTask>>,
+    /// Selected bundles that are not on disk because the CDN does not have them.
     missing: Mutex<BTreeSet<String>>,
 }
 
@@ -103,7 +103,7 @@ impl RawBundleLedger {
             selected: AtomicUsize::new(0),
             // Not zero, so a run that stops before it has planned publishes nothing.
             outstanding: AtomicUsize::new(usize::MAX),
-            served: Mutex::default(),
+            witnesses: Mutex::default(),
             missing: Mutex::default(),
         })
     }
@@ -284,15 +284,20 @@ impl AssetExecutionContext {
         );
         self.save_raw_bundle_ledger().await?;
         ledger.outstanding.store(due.len(), Ordering::Release);
-        let served = lock(&ledger.entries)
-            .iter()
-            .find(|(name, entry)| {
-                entry.shared_from.is_none()
-                    && info.bundles.contains_key(*name)
-                    && !due.contains(*name)
-            })
-            .map(|(name, _)| self.raw_bundle_task(name, info));
-        *lock(&ledger.served) = served;
+        *lock(&ledger.witnesses) = {
+            let entries = lock(&ledger.entries);
+            let names: Vec<_> = entries
+                .keys()
+                .chain(&due)
+                .filter(|name| info.bundles.contains_key(*name))
+                .collect();
+            let picks = [0, names.len() / 2, names.len().saturating_sub(1)];
+            picks
+                .iter()
+                .filter_map(|&pick| names.get(pick))
+                .map(|name| self.raw_bundle_task(name, info))
+                .collect()
+        };
 
         for task in &mut tasks {
             if due.remove(&task.bundle_path) {
@@ -551,7 +556,6 @@ impl AssetExecutionContext {
                 shared_from: None,
             },
         );
-        *lock(&ledger.served) = Some(task.clone());
         ledger.outstanding.fetch_sub(1, Ordering::AcqRel);
         Ok(())
     }
@@ -574,7 +578,18 @@ impl AssetExecutionContext {
             bundle = %task.bundle_path,
             "the catalogue names a raw bundle that the CDN does not have"
         );
-        lock(&ledger.missing).insert(task.bundle_path.clone());
+        // The file of an earlier job still is what the catalogue asks for.
+        let output = self.raw_bundle_output_path(&task.bundle_path)?;
+        let on_disk = lock(&ledger.entries)
+            .get(&task.bundle_path)
+            .is_some_and(|entry| {
+                entry.revision == task.revision
+                    && Some(&entry.content) == task.raw_content.as_ref()
+                    && entry.file.matches(&output)
+            });
+        if !on_disk {
+            lock(&ledger.missing).insert(task.bundle_path.clone());
+        }
         ledger.outstanding.fetch_sub(1, Ordering::AcqRel);
         if task.export_payloads {
             return Err(error);
@@ -604,21 +619,28 @@ impl AssetExecutionContext {
         {
             return Ok(false);
         }
-        let Some(served) = lock(&ledger.served).clone() else {
+        let still_refused = |served: Result<_, ClientError>| served.is_err_and(|e| refused(&e));
+        if !still_refused(self.ask_cdn_for(task).await?) {
             return Ok(false);
-        };
-        // In this order: a client that is still served afterwards was not the
-        // reason for the refusal before.
-        let again = self
-            .client
-            .fetch_bundle_etag(&self.bundle_request(task)?)
-            .await;
-        Ok(again.is_err_and(|error| refused(&error))
-            && self
-                .client
-                .fetch_bundle_etag(&self.bundle_request(&served)?)
-                .await
-                .is_ok())
+        }
+        // Asked last: a client that is still served was not the reason for the
+        // refusal before.
+        let witnesses = lock(&ledger.witnesses).clone();
+        for witness in witnesses {
+            if witness.bundle_path != task.bundle_path && self.ask_cdn_for(&witness).await?.is_ok()
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    async fn ask_cdn_for(
+        &self,
+        task: &DownloadTask,
+    ) -> Result<Result<Option<String>, ClientError>, AssetExecutionError> {
+        let request = self.bundle_request(task)?;
+        Ok(self.client.fetch_bundle_etag(&request).await)
     }
 
     fn resolved_release(&self) -> Result<&ResolvedRelease, AssetExecutionError> {
@@ -724,7 +746,7 @@ impl AssetExecutionContext {
 }
 
 /// `current.json`: names the catalogue whose bundles are all on disk, except
-/// the `missing` ones, which the CDN does not have either.
+/// the `missing` ones, which the CDN does not have.
 #[derive(Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 struct PublishedCatalog {
@@ -1274,40 +1296,38 @@ mod tests {
     #[tokio::test]
     async fn a_bundle_that_the_cdn_does_not_have_does_not_hold_the_catalogue_back() {
         let setup = Setup::new().await;
-        let refused = |crc| Bundle {
+        let refused = |crc, body| Bundle {
             status: Some(StatusCode::FORBIDDEN),
-            ..bundle(crc, "")
+            ..bundle(crc, body)
         };
-        setup.serve("jp", &[("a", bundle(1, "one"))]);
-        setup.update("jp", "1").await;
-
-        setup.serve("jp", &[("a", bundle(1, "one")), ("b", refused(2))]);
-        let (summary, requests) = setup.update("jp", "2").await;
+        // Also on the first job, whichever download finishes first.
+        setup.serve("jp", &[("a", bundle(1, "one")), ("b", refused(2, "two"))]);
+        let (summary, requests) = setup.update("jp", "1").await;
         assert_eq!(summary.failed_downloads, 0);
-        assert_eq!(
-            requests,
-            ["GET jp b", "HEAD jp a", "HEAD jp a", "HEAD jp b"]
-        );
+        assert_eq!(requests, ["GET jp a", "GET jp b", "HEAD jp a", "HEAD jp b"]);
         let published = setup.published("jp");
-        assert_eq!(published.asset_version, "2");
-        assert_eq!(
-            (published.in_scope, published.missing),
-            (2, vec!["b".into()])
-        );
+        assert_eq!(published.asset_version, "1");
+        assert_eq!(published.in_scope, 2);
+        assert_eq!(published.missing, ["b"]);
 
         // Refused altogether, the client cannot tell what is missing.
-        setup.serve("jp", &[("a", refused(1)), ("b", refused(2))]);
-        assert_eq!(setup.update("jp", "3").await.0.failed_downloads, 2);
-        assert_eq!(setup.published("jp").asset_version, "2");
+        setup.serve("jp", &[("a", refused(1, "one")), ("b", refused(2, "two"))]);
+        assert_eq!(setup.update("jp", "2").await.0.failed_downloads, 2);
+        assert_eq!(setup.published("jp").asset_version, "1");
+
+        // What is on disk already is not missing.
+        setup.serve("jp", &[("a", refused(1, "one")), ("c", bundle(3, "three"))]);
+        assert_eq!(setup.update("jp", "3").await.0.failed_downloads, 0);
+        let published = setup.published("jp");
+        assert_eq!(published.asset_version, "3");
+        assert!(published.missing.is_empty());
         assert_eq!(setup.read("jp/bundles/a.bundle"), "one");
 
         // Every run asks again, so a late upload is found.
         setup.serve("jp", &[("a", bundle(1, "one")), ("b", bundle(2, "two"))]);
-        setup.update("jp", "3").await;
+        setup.update("jp", "4").await;
         assert_eq!(setup.read("jp/bundles/b.bundle"), "two");
-        let published = setup.published("jp");
-        assert_eq!(published.asset_version, "3");
-        assert!(published.missing.is_empty());
+        assert!(setup.published("jp").missing.is_empty());
     }
 
     #[tokio::test]
@@ -1335,12 +1355,12 @@ mod tests {
 
         context.load_raw_bundle_ledger().unwrap();
         let ledger = context.raw_bundle_ledger.clone().unwrap();
-        // No bundle is known to be served yet.
+        // There is no other bundle to ask for.
         let settled = context.settle_failed_raw_bundle(&task, not_found());
         assert!(settled.await.is_err());
         assert!(lock(&ledger.missing).is_empty());
 
-        *lock(&ledger.served) = Some(context.raw_bundle_task("a", &info));
+        *lock(&ledger.witnesses) = vec![context.raw_bundle_task("a", &info)];
         let settled = context.settle_failed_raw_bundle(&task, not_found());
         assert!(settled.await.is_err());
         assert!(lock(&ledger.missing).contains("b"));
