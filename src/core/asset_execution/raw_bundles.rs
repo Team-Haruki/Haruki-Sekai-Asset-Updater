@@ -342,8 +342,10 @@ impl AssetExecutionContext {
             let by_name = matches_any(&share_by_name, name);
             let source = shared.iter().find_map(|region| {
                 let entry = region.entries.get(name)?;
-                let any_build = by_name && raw_bundles.share_with.first() == Some(&region.name);
-                (any_build || entry.content == content).then_some((region, entry))
+                let is_same_model = by_name
+                    && raw_bundles.share_with.first() == Some(&region.name)
+                    && is_rebuild(detail.file_size, entry.file.size);
+                (is_same_model || entry.content == content).then_some((region, entry))
             });
             if let Some((region, theirs)) = source {
                 let wanted = RawBundleEntry {
@@ -802,6 +804,14 @@ fn copy_raw_bundle(source: &Path, output: &Path) -> Result<FileStamp, AssetExecu
     })
 }
 
+/// Whether two regions' builds of a bundle differ no more than a rebuild makes
+/// them. A region that changed the model or a texture is further off.
+fn is_rebuild(ours: i64, theirs: u64) -> bool {
+    const MIN_BYTES: u64 = 4096;
+    let ours = u64::try_from(ours).unwrap_or(0);
+    ours.abs_diff(theirs) <= MIN_BYTES.max(ours / 100)
+}
+
 fn add_dependencies<'a>(info: &'a AssetBundleInfo, selected: &mut HashSet<&'a str>) {
     let mut pending: Vec<&str> = selected.iter().copied().collect();
     while let Some(name) = pending.pop() {
@@ -1244,7 +1254,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn only_the_first_region_shares_by_name() {
+    async fn only_a_rebuild_of_the_first_region_is_shared_by_name() {
         let mut setup = Setup::new().await;
         setup.serve(
             "jp",
@@ -1261,6 +1271,26 @@ mod tests {
             ],
         );
         setup.update("jp", "1").await;
+        assert_eq!(setup.update("tw", "").await.1, [""; 0]);
+
+        // tw changes the costume: its build is no longer a rebuild of jp's.
+        let changed = "tw's own body".repeat(1000);
+        setup.serve(
+            "tw",
+            &[
+                ("body/a", bundle(11, &changed)),
+                ("body/b", bundle(2, "same")),
+            ],
+        );
+        assert_eq!(setup.update("tw", "").await.1, ["GET tw body/a"]);
+        assert_eq!(setup.read("tw/bundles/body/a.bundle"), changed);
+        setup.serve(
+            "tw",
+            &[
+                ("body/a", bundle(10, "tw body")),
+                ("body/b", bundle(2, "same")),
+            ],
+        );
         assert_eq!(setup.update("tw", "").await.1, [""; 0]);
 
         // Behind another region, jp's build is no replacement for tw's own.

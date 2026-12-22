@@ -847,8 +847,8 @@ pub struct RawBundleExportConfig {
     /// Regions, in order of preference, whose raw bundles this one hard-links
     /// instead of downloading when the catalogues list the same content.
     pub share_with: Vec<String>,
-    /// Bundles shared with the first `share_with` region by name alone, even
-    /// where the two regions' builds differ.
+    /// Bundles shared with the first `share_with` region by name, where the two
+    /// regions' builds differ no more than a rebuild makes them.
     pub share_by_name: Vec<String>,
     /// Where `current.json` and `catalogs/<version>.msgpack` are published once
     /// every selected bundle is on disk. Omit to publish neither.

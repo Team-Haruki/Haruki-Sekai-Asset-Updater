@@ -277,8 +277,9 @@ Several regions can share one copy of what they have in common. A region with
 same content, and downloads only the rest. `share_by_name` extends this to
 bundles whose builds differ but are interchangeable, such as costume models; do
 not use it for localized ones. It applies to the first region of `share_with`
-only: the others can have a costume of their own under the same name in another
-colour or an unfinished build. Each region's directory stays complete, so readers
+only, since the others can have a costume of their own under the same name in
+another colour or an unfinished build. It also leaves out a bundle whose size is
+off by more than 1% and 4 KB: there the region has changed the model. Each region's directory stays complete, so readers
 need not know which files are shared. The regions must be on one filesystem and
 export the same platform (it is part of the provider's URL templates), and a copy
 of the tree needs hard links preserved (`rsync -H`) to stay small. Run the shared
