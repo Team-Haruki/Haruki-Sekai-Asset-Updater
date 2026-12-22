@@ -2,6 +2,7 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use reqwest::header::{HeaderMap, ETAG};
 use sekai_asset_pipeline::{validate_relative_bundle_path, BundleRequest};
 use tokio::fs::{File, OpenOptions};
 use tokio::io::AsyncWriteExt;
@@ -23,6 +24,8 @@ pub struct DownloadedBundle {
     pub wire_bytes: u64,
     /// Bytes in `path`, after the optional four-byte header was removed.
     pub decoded_bytes: u64,
+    /// The provider's `ETag` for the wire bytes, unquoted.
+    pub etag: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -132,18 +135,7 @@ impl SekaiAssetClient {
         request: &BundleRequest,
         destination: &Path,
     ) -> Result<DownloadedBundle, ClientError> {
-        validate_bundle_request(request)?;
-        if self.provider_kind() != request.provider {
-            return Err(ClientError::ProviderMismatch {
-                client: self.provider_kind(),
-                request: request.provider,
-            });
-        }
-        let url = self.endpoint.render_bundle_url(
-            &request.release,
-            &request.bundle.download_path,
-            &cache_buster_jst(),
-        );
+        let url = self.bundle_url(request)?;
         let parent = destination.parent().unwrap_or_else(|| Path::new("."));
         tokio::fs::create_dir_all(parent)
             .await
@@ -158,6 +150,38 @@ impl SekaiAssetClient {
         .await
     }
 
+    /// Asks the provider for a bundle's current `ETag` without downloading it.
+    ///
+    /// The catalogue row is not a byte identity: a new asset version can serve
+    /// rebuilt bytes under an unchanged row. `None` means the provider sent no
+    /// `ETag`, so nothing can be concluded.
+    pub async fn fetch_bundle_etag(
+        &self,
+        request: &BundleRequest,
+    ) -> Result<Option<String>, ClientError> {
+        let url = self.bundle_url(request)?;
+        self.retry("bundle HEAD", || async {
+            let response = self.send(reqwest::Method::HEAD, &url).await?;
+            Ok(etag(response.headers()))
+        })
+        .await
+    }
+
+    fn bundle_url(&self, request: &BundleRequest) -> Result<String, ClientError> {
+        validate_bundle_request(request)?;
+        if self.provider_kind() != request.provider {
+            return Err(ClientError::ProviderMismatch {
+                client: self.provider_kind(),
+                request: request.provider,
+            });
+        }
+        Ok(self.endpoint.render_bundle_url(
+            &request.release,
+            &request.bundle.download_path,
+            &cache_buster_jst(),
+        ))
+    }
+
     async fn download_bundle_once(
         &self,
         request: &BundleRequest,
@@ -166,6 +190,7 @@ impl SekaiAssetClient {
     ) -> Result<DownloadedBundle, ClientError> {
         let mut response = self.send_get(url).await?;
         let declared = response.content_length();
+        let etag = etag(response.headers());
         reject_declared_size(url, self.max_bundle_bytes, declared)?;
 
         let (mut file, temp_path) = create_temp_file(destination).await?;
@@ -231,8 +256,15 @@ impl SekaiAssetClient {
             path: destination.to_path_buf(),
             wire_bytes,
             decoded_bytes,
+            etag,
         })
     }
+}
+
+fn etag(headers: &HeaderMap) -> Option<String> {
+    let value = headers.get(ETAG)?.to_str().ok()?;
+    let value = value.trim_start_matches("W/").trim_matches('"');
+    (!value.is_empty()).then(|| value.to_string())
 }
 
 fn validate_bundle_request(request: &BundleRequest) -> Result<(), ClientError> {
@@ -534,6 +566,48 @@ mod tests {
         assert_eq!(error.category(), ClientErrorCategory::SizeExceeded);
         assert!(!destination.exists());
         assert!(std::fs::read_dir(dir.path()).unwrap().next().is_none());
+    }
+
+    #[tokio::test]
+    async fn etags_are_read_from_downloads_and_head_requests() {
+        let app = Router::new()
+            .route(
+                "/bundle/strong",
+                get(|| async { ([("etag", "\"abc\"")], Body::from(b"ok".as_slice())) }),
+            )
+            .route(
+                "/bundle/weak",
+                get(|| async { ([("etag", "W/\"abc\"")], Body::empty()) }),
+            )
+            .route("/bundle/none", get(|| async { Body::empty() }));
+        let client = client_for(app, ClientLimits::default()).await;
+        let named = |name: &str| {
+            let mut request = request(2);
+            request.bundle.download_path = name.to_string();
+            request
+        };
+        let dir = tempdir().unwrap();
+        let downloaded = client
+            .download_bundle_to_file(&named("strong"), &dir.path().join("strong"))
+            .await
+            .unwrap();
+        assert_eq!(downloaded.etag.as_deref(), Some("abc"));
+        for (name, expected) in [
+            ("strong", Some("abc")),
+            ("weak", Some("abc")),
+            ("none", None),
+        ] {
+            let etag = client.fetch_bundle_etag(&named(name)).await.unwrap();
+            assert_eq!(etag.as_deref(), expected, "{name}");
+        }
+        assert!(matches!(
+            client.fetch_bundle_etag(&named("missing")).await,
+            Err(ClientError::HttpStatus { status: 404, .. })
+        ));
+        assert!(matches!(
+            client.fetch_bundle_etag(&named("../up")).await,
+            Err(ClientError::Pipeline(_))
+        ));
     }
 
     #[tokio::test]

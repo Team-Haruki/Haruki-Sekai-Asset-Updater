@@ -1,6 +1,6 @@
 //! Fetching a bundle and getting its payloads onto disk.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
@@ -9,10 +9,9 @@ use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 
-use super::cache::{bundle_hash_index_key, configured_asset_bundle_cache_dir};
+use super::cache::configured_asset_bundle_cache_dir;
 use super::model::{
-    AssetExecutionContext, BundleFetch, BundleFetchSource, BundleWritePlan, DownloadTask,
-    NativeBundlePostProcessJob,
+    AssetExecutionContext, BundleFetch, BundleFetchSource, DownloadTask, NativeBundlePostProcessJob,
 };
 use super::progress::ExecutionProgressUpdate;
 use super::runner::BundleMemoryLimiter;
@@ -21,7 +20,7 @@ use crate::core::download_records::DownloadRecord;
 use crate::core::errors::AssetExecutionError;
 use crate::core::models::{ExecutionSummary, JobPhase};
 use sekai_asset_pipeline::{
-    asset_category_name, export_unity_asset_bundle_payloads_with_registry, raw_bundle_output_path,
+    asset_category_name, export_unity_asset_bundle_payloads_with_registry,
     NativeSemanticExportPathRegistry,
 };
 
@@ -33,6 +32,7 @@ impl AssetExecutionContext {
         cancel_flag: Option<Arc<AtomicBool>>,
     ) -> Result<ExecutionSummary, AssetExecutionError> {
         self.ensure_not_cancelled(&cancel_flag)?;
+        self.load_raw_bundle_ledger()?;
         Self::send_progress(
             &progress,
             ExecutionProgressUpdate::Phase {
@@ -44,7 +44,7 @@ impl AssetExecutionContext {
         self.fetch_runtime_cookies_if_required().await?;
 
         self.ensure_not_cancelled(&cancel_flag)?;
-        let info = self.fetch_asset_bundle_info().await?;
+        let info = Arc::new(self.fetch_asset_bundle_info().await?);
         Self::send_progress(
             &progress,
             ExecutionProgressUpdate::Phase {
@@ -53,10 +53,13 @@ impl AssetExecutionContext {
             },
         );
         let tasks = if configured_asset_bundle_cache_dir(app_config).is_some() {
-            self.build_standard_download_tasks(&info, &DownloadRecord::new())
+            self.build_download_tasks(&info, &DownloadRecord::new())
         } else {
-            self.build_raw_bundle_filter_tasks(&info)
+            Vec::new()
         };
+        let tasks = self
+            .add_raw_bundle_tasks(app_config, tasks, &info, &cancel_flag)
+            .await?;
         let discovered_bundles = info.bundles.len();
         let queued_downloads = tasks.len();
         Self::send_progress(
@@ -70,8 +73,9 @@ impl AssetExecutionContext {
             tracing::info!(
                 region = %self.region_name,
                 discovered = discovered_bundles,
-                "no assets matched prefetch filters"
+                "no bundles to prefetch"
             );
+            self.finish_raw_bundles().await?;
             return Ok(ExecutionSummary {
                 discovered_bundles,
                 queued_downloads: 0,
@@ -141,12 +145,26 @@ impl AssetExecutionContext {
 
         let mut completed = 0usize;
         let mut failed = 0usize;
+        let mut outcome = Ok(());
         while let Some(result) = joins.join_next().await {
-            self.handle_prefetch_result(result, &progress, &mut completed, &mut failed)?;
+            outcome = self.handle_prefetch_result(result, &progress, &mut completed, &mut failed);
+            if outcome.is_err() {
+                break;
+            }
+            if let Err(err) = self.checkpoint_raw_bundles().await {
+                tracing::warn!(
+                    region = %self.region_name,
+                    error = %err,
+                    "mid-run save of the raw bundle ledger failed; will retry at end"
+                );
+            }
             if let Some(task) = remaining_tasks.next() {
                 spawn_prefetch_task(&mut joins, task);
             }
         }
+        // Saved before a cancellation is reported: the finished copies stay on disk.
+        self.finish_raw_bundles().await?;
+        outcome?;
 
         Ok(ExecutionSummary {
             discovered_bundles,
@@ -215,9 +233,7 @@ impl AssetExecutionContext {
         app_config: &AppConfig,
         task: &DownloadTask,
         progress: &Option<UnboundedSender<ExecutionProgressUpdate>>,
-        haruki_3d_work_root: Option<&Path>,
         export_path_registry: &NativeSemanticExportPathRegistry,
-        bundle_hash_index: Option<&Arc<std::sync::Mutex<DownloadRecord>>>,
     ) -> Result<Option<NativeBundlePostProcessJob>, AssetExecutionError> {
         let asset_save_dir = self.region.paths.asset_save_dir.clone().ok_or_else(|| {
             AssetExecutionError::MissingAssetSaveDir {
@@ -235,16 +251,7 @@ impl AssetExecutionContext {
             },
         );
 
-        let write_plan = self.bundle_write_plan(
-            task,
-            &asset_save_dir,
-            haruki_3d_work_root,
-            bundle_hash_index,
-        )?;
-        if write_plan.raw_target.is_some() || write_plan.haruki_3d_target.is_some() {
-            Self::persist_bundle_payload(fetch.path.clone(), write_plan).await?;
-        }
-
+        self.export_raw_bundle(task, &fetch).await?;
         if !task.export_payloads {
             return Ok(None);
         }
@@ -257,58 +264,7 @@ impl AssetExecutionContext {
             export_path_registry,
         )
         .await
-    }
-
-    pub(super) fn bundle_write_plan(
-        &self,
-        task: &DownloadTask,
-        asset_save_dir: &str,
-        haruki_3d_work_root: Option<&Path>,
-        bundle_hash_index: Option<&Arc<std::sync::Mutex<DownloadRecord>>>,
-    ) -> Result<BundleWritePlan, AssetExecutionError> {
-        let raw_target = self
-            .matches_raw_bundle_filters(&task.bundle_path)
-            .then(|| self.raw_bundle_output_path(asset_save_dir, &task.bundle_path))
-            .transpose()?;
-        let haruki_3d_target = task
-            .stage_haruki_3d
-            .then_some(haruki_3d_work_root)
-            .flatten()
-            .map(|root| raw_bundle_output_path(root, &task.bundle_path))
-            .transpose()?;
-        Ok(BundleWritePlan {
-            raw_target,
-            haruki_3d_target,
-            bundle_hash_index: bundle_hash_index.cloned(),
-            bundle_hash_index_key: bundle_hash_index_key(&task.bundle_path)?,
-        })
-    }
-
-    pub(super) async fn persist_bundle_payload(
-        payload: PathBuf,
-        plan: BundleWritePlan,
-    ) -> Result<(), AssetExecutionError> {
-        tokio::task::spawn_blocking(move || Self::copy_bundle_payload(&payload, plan))
-            .await
-            .map_err(|source| AssetExecutionError::BlockingTask(source.to_string()))?
-    }
-
-    pub(super) fn copy_bundle_payload(
-        payload: &Path,
-        plan: BundleWritePlan,
-    ) -> Result<(), AssetExecutionError> {
-        if let Some(path) = plan.raw_target {
-            Self::copy_raw_bundle(payload, &path)?;
-        }
-        if let Some(path) = plan.haruki_3d_target {
-            Self::copy_haruki_3d_work_bundle(payload, &path)?;
-            Self::record_bundle_payload_hash(
-                plan.bundle_hash_index,
-                plan.bundle_hash_index_key,
-                &path,
-            )?;
-        }
-        Ok(())
+        .map(Some)
     }
 
     pub(super) async fn export_bundle_payloads(
@@ -318,7 +274,7 @@ impl AssetExecutionContext {
         asset_save_dir: &str,
         bundle_file: &Path,
         export_path_registry: &NativeSemanticExportPathRegistry,
-    ) -> Result<Option<NativeBundlePostProcessJob>, AssetExecutionError> {
+    ) -> Result<NativeBundlePostProcessJob, AssetExecutionError> {
         let export_started = Instant::now();
         let options = pipeline_options(app_config, &self.region);
         let payload_export = export_unity_asset_bundle_payloads_with_registry(
@@ -330,7 +286,7 @@ impl AssetExecutionContext {
             export_path_registry,
         )
         .await;
-        Ok(Some(NativeBundlePostProcessJob {
+        Ok(NativeBundlePostProcessJob {
             bundle_path: task.bundle_path.clone(),
             bundle_hash: task.revision.clone(),
             export_started,
@@ -338,7 +294,7 @@ impl AssetExecutionContext {
             backlog_wait_ms: 0,
             _backlog_permit: None,
             _memory_permit: None,
-        }))
+        })
     }
 
     pub(super) async fn prefetch_bundle(
@@ -347,11 +303,6 @@ impl AssetExecutionContext {
         task: &DownloadTask,
         progress: &Option<UnboundedSender<ExecutionProgressUpdate>>,
     ) -> Result<(), AssetExecutionError> {
-        let asset_save_dir = self.region.paths.asset_save_dir.clone().ok_or_else(|| {
-            AssetExecutionError::MissingAssetSaveDir {
-                region: self.region_name.clone(),
-            }
-        })?;
         let download_started = Instant::now();
         let fetch = self.fetch_deobfuscated_bundle(app_config, task).await?;
         Self::send_progress(
@@ -362,20 +313,7 @@ impl AssetExecutionContext {
                 elapsed_ms: download_started.elapsed().as_millis(),
             },
         );
-        if configured_asset_bundle_cache_dir(app_config).is_none()
-            || self.matches_raw_bundle_filters(&task.bundle_path)
-        {
-            let raw_path = self.raw_bundle_output_path(&asset_save_dir, &task.bundle_path)?;
-            Self::copy_raw_bundle(&fetch.path, &raw_path)?;
-            tracing::debug!(
-                region = %self.region_name,
-                bundle = %task.bundle_path,
-                output = %raw_path.display(),
-                http_version = ?app_config.server.asset_http_version,
-                "prefetched raw asset bundle"
-            );
-        }
-        Ok(())
+        self.export_raw_bundle(task, &fetch).await
     }
 
     pub(super) async fn fetch_deobfuscated_bundle(
@@ -398,6 +336,7 @@ impl AssetExecutionContext {
             return Ok(BundleFetch {
                 path: downloaded.path,
                 decoded_bytes: downloaded.decoded_bytes,
+                etag: downloaded.etag,
                 source: BundleFetchSource::Network,
                 _temporary_directory: Some(temporary_directory),
             });
@@ -405,29 +344,12 @@ impl AssetExecutionContext {
 
         self.get_bundle_with_cache(task, &cache_dir).await
     }
-
-    pub(super) fn copy_raw_bundle(source: &Path, path: &Path) -> Result<(), AssetExecutionError> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).map_err(|source| {
-                AssetExecutionError::CreateRawBundleDir {
-                    path: parent.to_path_buf(),
-                    source,
-                }
-            })?;
-        }
-        std::fs::copy(source, path).map_err(|source| AssetExecutionError::WriteRawBundle {
-            path: path.to_path_buf(),
-            source,
-        })?;
-        Ok(())
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use crate::core::pipeline::prepare_asset_run;
     use std::collections::{BTreeMap, HashMap};
-    use std::sync::{Arc, Mutex};
 
     use axum::body::Body;
 
@@ -440,11 +362,10 @@ mod tests {
         RegionPathsConfig, RegionProviderConfig, RegionRuntimeConfig,
     };
 
-    use crate::core::download_records::DownloadRecord;
     use crate::core::errors::AssetExecutionError;
     use crate::core::models::{AssetUpdateMode, AssetUpdateRequest};
 
-    use super::super::model::{AssetExecutionContext, BundleWritePlan, DownloadTask};
+    use super::super::model::{AssetExecutionContext, DownloadTask};
     use super::super::progress::ExecutionProgressUpdate;
 
     use super::super::test_support::{encrypt_asset_info, TEST_AES_IV_HEX, TEST_AES_KEY_HEX};
@@ -471,7 +392,7 @@ mod tests {
         region.export.raw_bundles = raw_bundle.then_some(RawBundleExportConfig {
             output_dir: None,
             include: vec!["^start/".to_string()],
-            exclude: Vec::new(),
+            ..RawBundleExportConfig::default()
         });
         let config = AppConfig {
             regions: BTreeMap::from([("jp".to_string(), region)]),
@@ -500,7 +421,7 @@ mod tests {
             },
             priority: 0,
             export_payloads: false,
-            stage_haruki_3d: true,
+            raw_content: Some("1-1".to_string()),
         }
     }
 
@@ -602,12 +523,8 @@ mod tests {
                 raw_bundles: Some(RawBundleExportConfig {
                     output_dir: None,
                     include: vec!["^start/".to_string()],
-                    exclude: Vec::new(),
+                    ..RawBundleExportConfig::default()
                 }),
-                haruki_3d: crate::core::config::Haruki3dExportConfig {
-                    enabled: true,
-                    ..crate::core::config::Haruki3dExportConfig::default()
-                },
                 ..crate::core::config::RegionExportConfig::default()
             },
             ..RegionConfig::default()
@@ -724,87 +641,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn bundle_write_plan_persists_both_targets_and_hashes_staged_payload() {
-        let temp = tempdir().unwrap();
-        let save = temp.path().join("save");
-        let work = temp.path().join("work");
-        let (_, context) = local_context(Some(save.to_string_lossy().into_owned()), true);
-        let bundle_task = task("start/a");
-        let index = Arc::new(Mutex::new(DownloadRecord::new()));
-
-        let plan = context
-            .bundle_write_plan(
-                &bundle_task,
-                save.to_str().unwrap(),
-                Some(&work),
-                Some(&index),
-            )
-            .unwrap();
-        let raw = plan.raw_target.clone().unwrap();
-        let staged = plan.haruki_3d_target.clone().unwrap();
-        let source = temp.path().join("payload");
-        std::fs::write(&source, b"payload").unwrap();
-        AssetExecutionContext::persist_bundle_payload(source, plan)
-            .await
-            .unwrap();
-
-        assert_eq!(std::fs::read(raw).unwrap(), b"payload");
-        assert_eq!(std::fs::read(staged).unwrap(), b"payload");
-        assert_eq!(index.lock().unwrap().len(), 1);
-
-        let invalid = task("../escape");
-        assert!(context
-            .bundle_write_plan(&invalid, save.to_str().unwrap(), Some(&work), None)
-            .is_err());
-    }
-
-    #[test]
-    fn raw_bundle_copy_reports_source_and_parent_errors() {
-        let temp = tempdir().unwrap();
-        let destination = temp.path().join("nested/bundle");
-        assert!(matches!(
-            AssetExecutionContext::copy_raw_bundle(&temp.path().join("missing"), &destination),
-            Err(AssetExecutionError::WriteRawBundle { .. })
-        ));
-
-        let source = temp.path().join("source");
-        let parent_file = temp.path().join("parent-file");
-        std::fs::write(&source, b"payload").unwrap();
-        std::fs::write(&parent_file, b"not a directory").unwrap();
-        assert!(matches!(
-            AssetExecutionContext::copy_raw_bundle(&source, &parent_file.join("bundle")),
-            Err(AssetExecutionError::CreateRawBundleDir { .. })
-        ));
-
-        AssetExecutionContext::copy_bundle_payload(
-            &source,
-            BundleWritePlan {
-                raw_target: None,
-                haruki_3d_target: None,
-                bundle_hash_index: None,
-                bundle_hash_index_key: "unused".to_string(),
-            },
-        )
-        .unwrap();
-    }
-
-    #[tokio::test]
     async fn bundle_operations_reject_missing_save_directory_before_network_io() {
         let (config, context) = local_context(None, false);
         let task = task("start/a");
-        assert!(matches!(
-            context.prefetch_bundle(&config, &task, &None).await,
-            Err(AssetExecutionError::MissingAssetSaveDir { .. })
-        ));
         assert!(matches!(
             context
                 .download_and_export_bundle_payloads(
                     &config,
                     &task,
                     &None,
-                    None,
                     &NativeSemanticExportPathRegistry::default(),
-                    None,
                 )
                 .await,
             Err(AssetExecutionError::MissingAssetSaveDir { .. })

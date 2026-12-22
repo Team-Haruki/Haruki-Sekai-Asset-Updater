@@ -1,0 +1,1257 @@
+//! Raw bundle export: which bundles it selects, which are already on disk, and
+//! which another region has on disk.
+//!
+//! The selection is independent of the region's download filters. It has its own
+//! ledger, so a bundle that only this export wants never enters the record of
+//! the payload export, and the other way round.
+
+use std::collections::{BTreeMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant, UNIX_EPOCH};
+
+use futures_util::StreamExt;
+use regex::Regex;
+use serde::{Deserialize, Serialize};
+
+use super::model::{AssetExecutionContext, BundleFetch, DownloadTask};
+use crate::core::config::{AppConfig, RawBundleExportConfig, RegionConfig, RegionProviderConfig};
+use crate::core::download_records::{load_record, save_record};
+use crate::core::errors::AssetExecutionError;
+use crate::core::models::AssetUpdateMode;
+use crate::core::regions::{compile_patterns, matches_any};
+use sekai_asset_pipeline::{AssetBundleDetail, AssetBundleInfo};
+
+/// The ledger of a full export is several megabytes, so a run saves it by the
+/// clock rather than every few bundles.
+const LEDGER_SAVE_INTERVAL: Duration = Duration::from_secs(30);
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct RawBundleEntry {
+    /// The revision in this region's catalogue that the file stands for.
+    revision: String,
+    /// [`content_key`] of the catalogue row the file was downloaded under. For a
+    /// file shared by name that is the other region's row, not this one's.
+    content: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    etag: Option<String>,
+    /// The asset version whose CDN path is known to serve this file.
+    asset_version: String,
+    file: FileStamp,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    shared_from: Option<String>,
+}
+
+/// Tells whether a file is still the one that was recorded, without reading it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+struct FileStamp {
+    size: u64,
+    modified_ns: u64,
+}
+
+impl FileStamp {
+    fn read(path: &Path) -> std::io::Result<Self> {
+        let metadata = std::fs::metadata(path)?;
+        let modified = metadata.modified()?.duration_since(UNIX_EPOCH);
+        Ok(Self {
+            size: metadata.len(),
+            modified_ns: modified
+                .map_or(0, |elapsed| u64::try_from(elapsed.as_nanos()).unwrap_or(0)),
+        })
+    }
+
+    fn matches(self, path: &Path) -> bool {
+        Self::read(path).is_ok_and(|stamp| stamp == self)
+    }
+}
+
+type RawBundleEntries = BTreeMap<String, RawBundleEntry>;
+
+/// Every raw bundle already written, by bundle path.
+#[derive(Debug)]
+pub(super) struct RawBundleLedger {
+    path: PathBuf,
+    entries: Mutex<RawBundleEntries>,
+    unsaved: AtomicBool,
+    last_saved: Mutex<Instant>,
+    /// Bundles in the current selection, and how many of them are still to be
+    /// written. The catalogue is published only when none are.
+    selected: AtomicUsize,
+    outstanding: AtomicUsize,
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    // Every critical section is a single operation, so a poisoned lock still
+    // guards a consistent value.
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl RawBundleLedger {
+    fn load(path: PathBuf) -> Result<Self, AssetExecutionError> {
+        Ok(Self {
+            entries: Mutex::new(load_record(&path)?),
+            path,
+            unsaved: AtomicBool::new(false),
+            last_saved: Mutex::new(Instant::now()),
+            selected: AtomicUsize::new(0),
+            // Not zero, so a run that stops before it has planned publishes nothing.
+            outstanding: AtomicUsize::new(usize::MAX),
+        })
+    }
+
+    fn record(&self, bundle_path: &str, entry: RawBundleEntry) {
+        lock(&self.entries).insert(bundle_path.to_string(), entry);
+        self.unsaved.store(true, Ordering::Release);
+    }
+
+    fn save(&self) -> Result<(), AssetExecutionError> {
+        if self.unsaved.swap(false, Ordering::AcqRel) {
+            let entries = lock(&self.entries).clone();
+            if let Err(error) = save_record(&self.path, &entries) {
+                self.unsaved.store(true, Ordering::Release);
+                return Err(error.into());
+            }
+        }
+        *lock(&self.last_saved) = Instant::now();
+        Ok(())
+    }
+}
+
+/// The ledger's file: next to the region's download record and named after it,
+/// so regions that keep their records in one directory do not share a ledger.
+fn ledger_path(download_record_file: &str) -> PathBuf {
+    Path::new(download_record_file).with_extension("raw_bundles.json")
+}
+
+/// What two regions' catalogue rows must agree on to be the same content. Their
+/// `hash` fields cannot be compared: Nuverse catalogues leave it empty.
+fn content_key(detail: &AssetBundleDetail) -> String {
+    format!("{}-{}", detail.crc, detail.file_size)
+}
+
+fn raw_bundle_root(
+    region_name: &str,
+    region: &RegionConfig,
+) -> Result<PathBuf, AssetExecutionError> {
+    let output_dir = region
+        .export
+        .raw_bundles
+        .as_ref()
+        .and_then(|raw_bundles| raw_bundles.output_dir.as_deref());
+    match (output_dir, &region.paths.asset_save_dir) {
+        (Some(output_dir), _) => Ok(PathBuf::from(output_dir)),
+        (None, Some(asset_save_dir)) => Ok(Path::new(asset_save_dir).join("AssetBundles")),
+        (None, None) => Err(AssetExecutionError::MissingAssetSaveDir {
+            region: region_name.to_string(),
+        }),
+    }
+}
+
+/// A region this one may link bundles from, as it was when planning started.
+struct SharedRegion {
+    name: String,
+    root: PathBuf,
+    entries: RawBundleEntries,
+}
+
+/// The selected bundles that are not known to be current.
+#[derive(Debug, Default)]
+struct PendingBundles {
+    /// Missing, or listed under another revision.
+    due: HashSet<String>,
+    /// On disk under the current revision, but not checked against the CDN of
+    /// this asset version.
+    unverified: Vec<String>,
+}
+
+impl AssetExecutionContext {
+    /// Reads the ledger. Call it while holding the region lock: a ledger read
+    /// earlier could miss what a concurrent job of the region wrote.
+    pub(super) fn load_raw_bundle_ledger(&mut self) -> Result<(), AssetExecutionError> {
+        self.raw_bundle_ledger = match &self.region.export.raw_bundles {
+            Some(_) => {
+                let path = ledger_path(&self.download_record_file);
+                Some(Arc::new(RawBundleLedger::load(path)?))
+            }
+            None => None,
+        };
+        Ok(())
+    }
+
+    /// Saves the ledger if the last save is long enough ago.
+    pub(super) async fn checkpoint_raw_bundles(&self) -> Result<(), AssetExecutionError> {
+        match &self.raw_bundle_ledger {
+            Some(ledger) if lock(&ledger.last_saved).elapsed() >= LEDGER_SAVE_INTERVAL => {}
+            _ => return Ok(()),
+        }
+        self.save_raw_bundle_ledger().await
+    }
+
+    async fn save_raw_bundle_ledger(&self) -> Result<(), AssetExecutionError> {
+        let Some(ledger) = self.raw_bundle_ledger.clone() else {
+            return Ok(());
+        };
+        blocking(move || ledger.save()).await
+    }
+
+    /// Saves the ledger and, if every selected bundle is on disk, publishes the
+    /// catalogue they belong to.
+    pub(super) async fn finish_raw_bundles(&self) -> Result<(), AssetExecutionError> {
+        self.save_raw_bundle_ledger().await?;
+        let context = self.clone();
+        blocking(move || context.publish_raw_catalog()).await
+    }
+
+    /// The bundles matching `export.raw_bundles`, plus everything they depend on
+    /// (`exclude` and `superseded` do not apply to dependencies: a bundle cannot
+    /// load without them).
+    fn select_raw_bundles<'a>(&self, info: &'a AssetBundleInfo) -> HashSet<&'a str> {
+        let Some(raw_bundles) = self.region.export.raw_bundles.as_ref() else {
+            return HashSet::new();
+        };
+        let include = compile_patterns(&raw_bundles.include);
+        let exclude = compile_patterns(&raw_bundles.exclude);
+        let superseded: Vec<_> = raw_bundles
+            .superseded
+            .iter()
+            .filter_map(|entry| Some((Regex::new(&entry.pattern).ok()?, entry.by.as_str())))
+            .collect();
+        let is_superseded = |name: &str| {
+            superseded.iter().any(|(pattern, by)| {
+                let replacement = pattern.replace(name, *by);
+                replacement != name && info.bundles.contains_key(replacement.as_ref())
+            })
+        };
+        let mut selected: HashSet<&str> = info
+            .bundles
+            .keys()
+            .map(String::as_str)
+            .filter(|name| {
+                (include.is_empty() || matches_any(&include, name))
+                    && !matches_any(&exclude, name)
+                    && !is_superseded(name)
+            })
+            .collect();
+        let mut pending: Vec<&str> = selected.iter().copied().collect();
+        while let Some(name) = pending.pop() {
+            for dependency in &info.bundles[name].dependencies {
+                if let Some((dependency, _)) = info.bundles.get_key_value(dependency) {
+                    if selected.insert(dependency) {
+                        pending.push(dependency);
+                    }
+                }
+            }
+        }
+        selected
+    }
+
+    /// Links what another region already has, checks the rest against the CDN
+    /// when the asset version is new, then marks the tasks whose raw bundle is
+    /// due and appends one for every other due bundle, so a bundle both exports
+    /// want is downloaded once.
+    pub(super) async fn add_raw_bundle_tasks(
+        &self,
+        app_config: &AppConfig,
+        mut tasks: Vec<DownloadTask>,
+        info: &Arc<AssetBundleInfo>,
+        cancel_flag: &Option<Arc<AtomicBool>>,
+    ) -> Result<Vec<DownloadTask>, AssetExecutionError> {
+        let Some(ledger) = self.raw_bundle_ledger.clone() else {
+            return Ok(tasks);
+        };
+        let PendingBundles {
+            mut due,
+            unverified,
+        } = {
+            let context = self.clone();
+            let app_config = app_config.clone();
+            let info = info.clone();
+            blocking(move || context.compare_raw_bundles(&app_config, &info)).await?
+        };
+        let concurrency = app_config.effective_concurrency().download.max(1);
+        due.extend(
+            self.find_rebuilt_bundles(info, unverified, concurrency, cancel_flag)
+                .await?,
+        );
+        self.save_raw_bundle_ledger().await?;
+        ledger.outstanding.store(due.len(), Ordering::Release);
+
+        for task in &mut tasks {
+            if due.remove(&task.bundle_path) {
+                task.raw_content = Some(content_key(&info.bundles[&task.bundle_path]));
+            }
+        }
+        let mut raw_only: Vec<_> = due
+            .iter()
+            .map(|name| self.raw_bundle_task(name, info))
+            .collect();
+        raw_only.sort_by(|a, b| a.bundle_path.cmp(&b.bundle_path));
+        tasks.extend(raw_only);
+        Ok(tasks)
+    }
+
+    fn raw_bundle_task(&self, name: &str, info: &AssetBundleInfo) -> DownloadTask {
+        DownloadTask {
+            bundle: self.resolve_bundle(name, &info.bundles[name]),
+            priority: usize::MAX,
+            export_payloads: false,
+            raw_content: Some(content_key(&info.bundles[name])),
+        }
+    }
+
+    fn compare_raw_bundles(
+        &self,
+        app_config: &AppConfig,
+        info: &AssetBundleInfo,
+    ) -> Result<PendingBundles, AssetExecutionError> {
+        let (Some(ledger), Some(raw_bundles)) =
+            (&self.raw_bundle_ledger, &self.region.export.raw_bundles)
+        else {
+            return Ok(PendingBundles::default());
+        };
+        let asset_version = self.asset_version()?;
+        let shared = self.load_shared_regions(app_config, raw_bundles)?;
+        let share_by_name = compile_patterns(&raw_bundles.share_by_name);
+        let verify_all = self.request.mode == AssetUpdateMode::PrefetchRawBundles;
+        let selected = self.select_raw_bundles(info);
+        ledger.selected.store(selected.len(), Ordering::Release);
+
+        let mut pending = PendingBundles::default();
+        let (mut linked, mut link_failures) = (0_usize, 0_usize);
+        for name in selected {
+            let detail = &info.bundles[name];
+            let revision = self.resolve_bundle(name, detail).revision;
+            let content = content_key(detail);
+            let entry = lock(&ledger.entries).get(name).cloned();
+            let by_name = matches_any(&share_by_name, name);
+            let source = shared.iter().find_map(|region| {
+                let entry = region.entries.get(name)?;
+                (by_name || entry.content == content).then_some((region, entry))
+            });
+            if let Some((region, theirs)) = source {
+                let wanted = RawBundleEntry {
+                    revision: revision.clone(),
+                    asset_version: asset_version.to_string(),
+                    shared_from: Some(region.name.clone()),
+                    ..theirs.clone()
+                };
+                match self.link_raw_bundle(name, region, entry.as_ref(), &wanted) {
+                    Ok(changed) => {
+                        linked += usize::from(changed);
+                        if entry.as_ref() != Some(&wanted) {
+                            ledger.record(name, wanted);
+                        }
+                        continue;
+                    }
+                    Err(error) => {
+                        // Fall back to a copy of our own; the next run tries again.
+                        link_failures += 1;
+                        tracing::debug!(
+                            region = %self.region_name,
+                            bundle = %name,
+                            source = %region.name,
+                            error = %error,
+                            "raw bundle could not be shared"
+                        );
+                    }
+                }
+            }
+            let output = self.raw_bundle_output_path(name)?;
+            match entry {
+                Some(entry)
+                    if entry.revision == revision
+                        && entry.content == content
+                        && entry.file.matches(&output) =>
+                {
+                    if entry.asset_version != asset_version || verify_all {
+                        pending.unverified.push(name.to_string());
+                    }
+                }
+                _ => {
+                    pending.due.insert(name.to_string());
+                }
+            }
+        }
+        tracing::info!(
+            region = %self.region_name,
+            selected = ledger.selected.load(Ordering::Acquire),
+            linked,
+            link_failures,
+            due = pending.due.len(),
+            unverified = pending.unverified.len(),
+            "compared raw bundles with the catalogue"
+        );
+        Ok(pending)
+    }
+
+    fn load_shared_regions(
+        &self,
+        app_config: &AppConfig,
+        raw_bundles: &RawBundleExportConfig,
+    ) -> Result<Vec<SharedRegion>, AssetExecutionError> {
+        let mut shared = Vec::new();
+        for name in &raw_bundles.share_with {
+            let Some(region) = app_config.regions.get(name) else {
+                continue;
+            };
+            let Some(record) = &region.paths.downloaded_asset_record_file else {
+                continue;
+            };
+            shared.push(SharedRegion {
+                name: name.clone(),
+                root: raw_bundle_root(name, region)?,
+                entries: load_record(&ledger_path(record))?,
+            });
+        }
+        Ok(shared)
+    }
+
+    /// Points this region's path at the other region's file. Returns whether it
+    /// had to change anything.
+    ///
+    /// The other region replaces files by renaming, so this link keeps the old
+    /// content until the next run compares the catalogues again.
+    fn link_raw_bundle(
+        &self,
+        name: &str,
+        region: &SharedRegion,
+        current: Option<&RawBundleEntry>,
+        wanted: &RawBundleEntry,
+    ) -> Result<bool, AssetExecutionError> {
+        let output = self.raw_bundle_output_path(name)?;
+        let is_linked = current.is_some_and(|entry| {
+            entry.shared_from == wanted.shared_from && entry.file == wanted.file
+        });
+        if is_linked && wanted.file.matches(&output) {
+            return Ok(false);
+        }
+        let source = sekai_asset_pipeline::raw_bundle_output_path(&region.root, name)?;
+        replace_file(&output, |temporary| {
+            std::fs::hard_link(&source, temporary)?;
+            // Their job may have replaced the file since its ledger was read.
+            if wanted.file.matches(temporary) {
+                Ok(())
+            } else {
+                Err(std::io::Error::other(
+                    "the shared file is not the recorded one",
+                ))
+            }
+        })?;
+        Ok(true)
+    }
+
+    /// Which of the bundles the CDN serves other bytes for, although their
+    /// catalogue rows are unchanged.
+    async fn find_rebuilt_bundles(
+        &self,
+        info: &AssetBundleInfo,
+        names: Vec<String>,
+        concurrency: usize,
+        cancel_flag: &Option<Arc<AtomicBool>>,
+    ) -> Result<Vec<String>, AssetExecutionError> {
+        let Some(ledger) = self
+            .raw_bundle_ledger
+            .as_ref()
+            .filter(|_| !names.is_empty())
+        else {
+            return Ok(Vec::new());
+        };
+        let asset_version = self.asset_version()?;
+        let total = names.len();
+        let mut rebuilt = Vec::new();
+        let mut checks = futures_util::stream::iter(names)
+            .map(|name| async move {
+                let request = self.bundle_request(&self.raw_bundle_task(&name, info))?;
+                let etag = self.client.fetch_bundle_etag(&request).await;
+                Ok::<_, AssetExecutionError>((name, etag))
+            })
+            .buffer_unordered(concurrency);
+        while let Some(check) = checks.next().await {
+            self.ensure_not_cancelled(cancel_flag)?;
+            let (name, served) = check?;
+            let Some(mut entry) = lock(&ledger.entries).get(&name).cloned() else {
+                continue;
+            };
+            match served {
+                // Without an ETag on the CDN's side the catalogue row is all there is.
+                Ok(served) if served.is_none() || served == entry.etag => {
+                    if entry.asset_version != asset_version {
+                        entry.asset_version = asset_version.to_string();
+                        ledger.record(&name, entry);
+                    }
+                }
+                Ok(_) => rebuilt.push(name),
+                // Downloading it settles the question, or reports the failure.
+                Err(error) => {
+                    tracing::warn!(
+                        region = %self.region_name,
+                        bundle = %name,
+                        error = %error,
+                        "raw bundle could not be checked against the CDN"
+                    );
+                    rebuilt.push(name);
+                }
+            }
+        }
+        tracing::info!(
+            region = %self.region_name,
+            checked = total,
+            rebuilt = rebuilt.len(),
+            "checked raw bundles against the CDN"
+        );
+        Ok(rebuilt)
+    }
+
+    fn raw_bundle_output_path(&self, bundle_path: &str) -> Result<PathBuf, AssetExecutionError> {
+        let root = raw_bundle_root(&self.region_name, &self.region)?;
+        Ok(sekai_asset_pipeline::raw_bundle_output_path(
+            &root,
+            bundle_path,
+        )?)
+    }
+
+    /// Copies the bundle into the raw-bundle tree if the task asks for it.
+    pub(super) async fn export_raw_bundle(
+        &self,
+        task: &DownloadTask,
+        fetch: &BundleFetch,
+    ) -> Result<(), AssetExecutionError> {
+        let (Some(ledger), Some(content)) = (&self.raw_bundle_ledger, &task.raw_content) else {
+            return Ok(());
+        };
+        let output = self.raw_bundle_output_path(&task.bundle_path)?;
+        let source = fetch.path.clone();
+        let file = blocking(move || {
+            replace_file(&output, |temporary| {
+                std::fs::copy(&source, temporary).map(|_| ())
+            })?;
+            FileStamp::read(&output).map_err(|source| AssetExecutionError::WriteRawBundle {
+                path: output,
+                source,
+            })
+        })
+        .await?;
+        ledger.record(
+            &task.bundle_path,
+            RawBundleEntry {
+                revision: task.revision.clone(),
+                content: content.clone(),
+                etag: fetch.etag.clone(),
+                asset_version: self.asset_version()?.to_string(),
+                file,
+                shared_from: None,
+            },
+        );
+        ledger.outstanding.fetch_sub(1, Ordering::AcqRel);
+        Ok(())
+    }
+
+    fn asset_version(&self) -> Result<&str, AssetExecutionError> {
+        self.resolved_release
+            .as_ref()
+            .map(|release| release.asset_version.as_str())
+            .ok_or_else(|| {
+                AssetExecutionError::BlockingTask(
+                    "asset release must be resolved before exporting raw bundles".to_string(),
+                )
+            })
+    }
+
+    /// Whether the run has to keep the catalogue's bytes for publishing.
+    pub(super) fn publishes_raw_catalog(&self) -> bool {
+        self.raw_bundle_ledger.is_some()
+            && self
+                .region
+                .export
+                .raw_bundles
+                .as_ref()
+                .is_some_and(|raw_bundles| raw_bundles.catalog_dir.is_some())
+    }
+
+    fn publish_raw_catalog(&self) -> Result<(), AssetExecutionError> {
+        let (Some(ledger), Some(bytes)) = (&self.raw_bundle_ledger, &self.raw_catalog) else {
+            return Ok(());
+        };
+        let raw_bundles = self.region.export.raw_bundles.as_ref();
+        let Some(root) = raw_bundles.and_then(|raw_bundles| raw_bundles.catalog_dir.as_deref())
+        else {
+            return Ok(());
+        };
+        if ledger.outstanding.load(Ordering::Acquire) != 0 {
+            tracing::warn!(
+                region = %self.region_name,
+                "raw bundles are incomplete; keeping the published catalogue"
+            );
+            return Ok(());
+        }
+        let root = Path::new(root);
+        let current_path = root.join("current.json");
+        let previous: PublishedCatalog = load_record(&current_path)?;
+        let provider_version = self.asset_version()?;
+        // A Nuverse revision restarts with the app version, so it needs both.
+        let (asset_version, app_version) = match &self.region.provider {
+            RegionProviderConfig::Nuverse { app_version, .. } => (
+                format!("{app_version}-r{provider_version}"),
+                Some(app_version.clone()),
+            ),
+            RegionProviderConfig::ColorfulPalette { .. } => (provider_version.to_string(), None),
+        };
+        // The version comes from a request or a CDN response and names a file here.
+        let is_file_name = asset_version.starts_with(|c: char| c.is_ascii_alphanumeric())
+            && asset_version
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'));
+        if !is_file_name {
+            return Err(AssetExecutionError::InvalidRawBundlePath {
+                bundle: asset_version,
+                reason: "the asset version cannot name a catalogue file".to_string(),
+            });
+        }
+        let catalog = format!("catalogs/{asset_version}.msgpack");
+        replace_file(&root.join(&catalog), |temporary| {
+            std::fs::write(temporary, bytes.as_slice())
+        })?;
+        // One older catalogue stays for clients that read `current.json` just
+        // before it changed.
+        let (previous_catalog, obsolete) = if previous.catalog == catalog {
+            (previous.previous_catalog, None)
+        } else {
+            let last = Some(previous.catalog).filter(|name| !name.is_empty());
+            (last, previous.previous_catalog)
+        };
+        save_record(
+            &current_path,
+            &PublishedCatalog {
+                asset_hash: self
+                    .resolved_release
+                    .as_ref()
+                    .map(|release| release.asset_hash.clone())
+                    .filter(|hash| !hash.is_empty()),
+                provider_version: app_version.is_some().then(|| provider_version.to_string()),
+                asset_version,
+                app_version,
+                catalog: catalog.clone(),
+                previous_catalog,
+                in_scope: ledger.selected.load(Ordering::Acquire),
+                finished_at: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            },
+        )?;
+        if let Some(obsolete) = obsolete.filter(|name| *name != catalog) {
+            if is_published_catalog(&obsolete) {
+                let _ = std::fs::remove_file(root.join(obsolete));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// `current.json`: names the catalogue whose bundles are all on disk.
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct PublishedCatalog {
+    asset_version: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    asset_hash: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    app_version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    provider_version: Option<String>,
+    catalog: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    previous_catalog: Option<String>,
+    in_scope: usize,
+    finished_at: String,
+}
+
+/// Only a name this module writes is ever deleted, whatever `current.json` says.
+fn is_published_catalog(name: &str) -> bool {
+    name.strip_prefix("catalogs/")
+        .and_then(|name| name.strip_suffix(".msgpack"))
+        .is_some_and(|version| !version.is_empty() && !version.contains(['/', '\\']))
+}
+
+/// Puts what `write` creates at a temporary path into place in one step, so a
+/// reader never sees half a file and links to the old one keep its content.
+fn replace_file(
+    path: &Path,
+    write: impl FnOnce(&Path) -> std::io::Result<()>,
+) -> Result<(), AssetExecutionError> {
+    static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent).map_err(|source| AssetExecutionError::CreateRawBundleDir {
+        path: parent.to_path_buf(),
+        source,
+    })?;
+    let mut name = std::ffi::OsString::from(".");
+    name.push(path.file_name().unwrap_or_default());
+    name.push(format!(
+        ".tmp-{}-{}",
+        std::process::id(),
+        SEQUENCE.fetch_add(1, Ordering::Relaxed)
+    ));
+    let temporary = path.with_file_name(name);
+    let result = write(&temporary).and_then(|()| std::fs::rename(&temporary, path));
+    // Also after a success: renaming one link onto another of the same file
+    // leaves both names in place.
+    let _ = std::fs::remove_file(&temporary);
+    result.map_err(|source| AssetExecutionError::WriteRawBundle {
+        path: path.to_path_buf(),
+        source,
+    })
+}
+
+async fn blocking<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T, AssetExecutionError> + Send + 'static,
+) -> Result<T, AssetExecutionError> {
+    tokio::task::spawn_blocking(work)
+        .await
+        .map_err(|source| AssetExecutionError::BlockingTask(source.to_string()))?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use std::collections::HashMap;
+    use std::os::unix::fs::MetadataExt;
+
+    use axum::extract::{Path as UrlPath, State};
+    use axum::http::{header, Method, StatusCode};
+    use axum::response::IntoResponse;
+    use axum::routing::get;
+    use tempfile::{tempdir, TempDir};
+
+    use super::super::test_support::{encrypt_asset_info, test_region};
+    use crate::core::config::SupersededBundles;
+    use crate::core::models::{AssetUpdateRequest, ExecutionSummary};
+    use crate::core::pipeline::prepare_asset_run;
+    use sekai_asset_pipeline::AssetCategory;
+
+    #[derive(Clone, Default)]
+    struct Bundle {
+        crc: u64,
+        body: Vec<u8>,
+        dependencies: Vec<String>,
+        /// Listed, but answered with a 404.
+        broken: bool,
+    }
+
+    fn bundle(crc: u64, body: &str) -> Bundle {
+        Bundle {
+            crc,
+            body: body.as_bytes().to_vec(),
+            ..Bundle::default()
+        }
+    }
+
+    fn catalogue(bundles: &HashMap<String, Bundle>) -> AssetBundleInfo {
+        AssetBundleInfo {
+            version: Some("1".to_string()),
+            os: Some("ios".to_string()),
+            bundles: bundles
+                .iter()
+                .map(|(name, bundle)| {
+                    let detail = AssetBundleDetail {
+                        bundle_name: name.clone(),
+                        cache_file_name: String::new(),
+                        cache_directory_name: String::new(),
+                        hash: format!("hash-{}", bundle.crc),
+                        category: AssetCategory::StartApp,
+                        crc: bundle.crc.try_into().unwrap(),
+                        file_size: bundle.body.len().try_into().unwrap(),
+                        dependencies: bundle.dependencies.clone(),
+                        paths: Vec::new(),
+                        is_builtin: false,
+                        is_relocate: None,
+                        md5_hash: None,
+                        download_path: None,
+                    };
+                    (name.clone(), detail)
+                })
+                .collect(),
+        }
+    }
+
+    #[derive(Default)]
+    struct CdnState {
+        bundles: HashMap<String, HashMap<String, Bundle>>,
+        requests: Vec<String>,
+    }
+
+    /// A provider for every region, whose bundles a test can replace, and the
+    /// updater's files.
+    struct Setup {
+        cdn: Arc<Mutex<CdnState>>,
+        files: TempDir,
+        config: AppConfig,
+    }
+
+    async fn answer(
+        State(cdn): State<Arc<Mutex<CdnState>>>,
+        method: Method,
+        UrlPath((region, kind, path)): UrlPath<(String, String, String)>,
+    ) -> axum::response::Response {
+        let mut cdn = lock(&cdn);
+        let bundles = &cdn.bundles[&region];
+        match kind.as_str() {
+            "version" => "28".into_response(),
+            "info" => encrypt_asset_info(&catalogue(bundles)).into_response(),
+            _ => {
+                let bundle = bundles[&path].clone();
+                cdn.requests.push(format!("{method} {region} {path}"));
+                if bundle.broken {
+                    return StatusCode::NOT_FOUND.into_response();
+                }
+                let etag = format!("\"{}\"", String::from_utf8_lossy(&bundle.body));
+                ([(header::ETAG, etag)], bundle.body).into_response()
+            }
+        }
+    }
+
+    impl Setup {
+        /// `jp` exports everything; `tw` shares with it.
+        async fn new() -> Self {
+            let cdn = Arc::new(Mutex::new(CdnState::default()));
+            let app = axum::Router::new()
+                .route("/{region}/{kind}/{*path}", get(answer))
+                .with_state(cdn.clone());
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+            let files = tempdir().unwrap();
+            let region = |name: &str, provider| {
+                let mut region = test_region(provider);
+                let path = |file: &str| Some(files.path().join(file).to_string_lossy().into());
+                // The payload export has nothing to do; only raw bundles move.
+                region.filters.start_app = Vec::new();
+                region.filters.on_demand = Vec::new();
+                region.paths.asset_save_dir = path(&format!("{name}/save"));
+                region.paths.downloaded_asset_record_file = path(&format!("{name}.json"));
+                region.export.raw_bundles = Some(RawBundleExportConfig {
+                    output_dir: path(&format!("{name}/bundles")),
+                    catalog_dir: path(name),
+                    ..RawBundleExportConfig::default()
+                });
+                region
+            };
+            let jp = region(
+                "jp",
+                RegionProviderConfig::ColorfulPalette {
+                    asset_info_url_template: format!("http://{address}/jp/info/{{asset_version}}"),
+                    asset_bundle_url_template: format!(
+                        "http://{address}/jp/bundle/{{bundle_path}}"
+                    ),
+                    profile: "production".to_string(),
+                    profile_hashes: BTreeMap::from([("production".to_string(), String::new())]),
+                    required_cookies: false,
+                    cookie_bootstrap_url: None,
+                },
+            );
+            let mut tw = region(
+                "tw",
+                RegionProviderConfig::Nuverse {
+                    asset_version_url: format!("http://{address}/tw/version/now"),
+                    app_version: "6.4.0".to_string(),
+                    asset_info_url_template: format!("http://{address}/tw/info/{{asset_version}}"),
+                    asset_bundle_url_template: format!(
+                        "http://{address}/tw/bundle/{{bundle_path}}"
+                    ),
+                    required_cookies: false,
+                    cookie_bootstrap_url: None,
+                },
+            );
+            let raw_bundles = tw.export.raw_bundles.as_mut().unwrap();
+            raw_bundles.share_with = vec!["jp".to_string()];
+            raw_bundles.share_by_name = vec!["^body/".to_string()];
+            let mut config = AppConfig {
+                regions: BTreeMap::from([("jp".to_string(), jp), ("tw".to_string(), tw)]),
+                ..AppConfig::default()
+            };
+            config.execution.retry.attempts = 1;
+            config.validate().unwrap();
+            Self { cdn, files, config }
+        }
+
+        fn serve(&self, region: &str, bundles: &[(&str, Bundle)]) {
+            let bundles = bundles
+                .iter()
+                .map(|(name, bundle)| ((*name).to_string(), bundle.clone()))
+                .collect();
+            lock(&self.cdn).bundles.insert(region.to_string(), bundles);
+        }
+
+        fn context(
+            &self,
+            region: &str,
+            version: &str,
+            mode: AssetUpdateMode,
+        ) -> AssetExecutionContext {
+            let request = AssetUpdateRequest {
+                region: region.to_string(),
+                asset_version: Some(version.to_string()),
+                asset_hash: Some("hash".to_string()),
+                dry_run: false,
+                mode,
+            };
+            let prepared = prepare_asset_run(&self.config, &request).unwrap();
+            AssetExecutionContext::new(&self.config, &prepared, &request).unwrap()
+        }
+
+        /// Runs an update and returns the bundle requests it made, sorted.
+        async fn update(&self, region: &str, version: &str) -> (ExecutionSummary, Vec<String>) {
+            lock(&self.cdn).requests.clear();
+            let summary = self
+                .context(region, version, AssetUpdateMode::Update)
+                .execute(&self.config, None, None)
+                .await
+                .unwrap();
+            (summary, self.requests())
+        }
+
+        fn requests(&self) -> Vec<String> {
+            let mut requests = std::mem::take(&mut lock(&self.cdn).requests);
+            requests.sort();
+            requests
+        }
+
+        fn path(&self, path: &str) -> PathBuf {
+            self.files.path().join(path)
+        }
+
+        fn read(&self, path: &str) -> String {
+            std::fs::read_to_string(self.path(path)).unwrap()
+        }
+
+        fn inode(&self, path: &str) -> u64 {
+            std::fs::metadata(self.path(path)).unwrap().ino()
+        }
+
+        fn published(&self, region: &str) -> PublishedCatalog {
+            load_record(&self.path(&format!("{region}/current.json"))).unwrap()
+        }
+    }
+
+    #[tokio::test]
+    async fn selection_follows_dependencies_and_ignores_the_region_filters() {
+        let mut setup = Setup::new().await;
+        let raw_bundles = &mut setup
+            .config
+            .regions
+            .get_mut("jp")
+            .unwrap()
+            .export
+            .raw_bundles;
+        *raw_bundles = Some(RawBundleExportConfig {
+            include: vec!["^live_pv/".to_string()],
+            exclude: vec!["/debug/".to_string(), "^shader/".to_string()],
+            superseded: vec![SupersededBundles {
+                pattern: "^live_pv/character/(.*)$".to_string(),
+                by: "live_pv/characterv2/$1".to_string(),
+            }],
+            ..RawBundleExportConfig::default()
+        });
+        let context = setup.context("jp", "1", AssetUpdateMode::Update);
+        let with = |dependencies: &[&str]| Bundle {
+            dependencies: dependencies.iter().map(|d| (*d).to_string()).collect(),
+            ..Bundle::default()
+        };
+        let info = catalogue(&HashMap::from(
+            [
+                ("live_pv/body", with(&["shader/live", "live_pv/gone"])),
+                ("live_pv/debug/body", with(&["debug/only"])),
+                // A cycle, reached only through a dependency the excludes match.
+                ("shader/live", with(&["shader/common"])),
+                ("shader/common", with(&["shader/live"])),
+                ("shader/unused", with(&[])),
+                ("debug/only", with(&[])),
+                // Only the first has a replacement.
+                ("live_pv/character/1", with(&[])),
+                ("live_pv/characterv2/1", with(&[])),
+                ("live_pv/character/2", with(&[])),
+            ]
+            .map(|(name, bundle)| (name.to_string(), bundle)),
+        ));
+
+        assert_eq!(
+            context.select_raw_bundles(&info),
+            HashSet::from([
+                "live_pv/body",
+                "shader/live",
+                "shader/common",
+                "live_pv/characterv2/1",
+                "live_pv/character/2",
+            ])
+        );
+    }
+
+    #[tokio::test]
+    async fn a_region_downloads_only_what_the_other_one_does_not_have() {
+        let setup = Setup::new().await;
+        setup.serve(
+            "jp",
+            &[
+                ("music/a", bundle(1, "same")),
+                ("stamp/a", bundle(2, "japanese")),
+                ("body/a", bundle(3, "jp body")),
+            ],
+        );
+        setup.serve(
+            "tw",
+            &[
+                ("music/a", bundle(1, "same")),
+                ("stamp/a", bundle(20, "chinese!")),
+                ("body/a", bundle(30, "tw body")),
+                ("body/tw_only", bundle(4, "exclusive")),
+            ],
+        );
+        setup.update("jp", "1").await;
+
+        let (_, requests) = setup.update("tw", "").await;
+
+        assert_eq!(requests, ["GET tw body/tw_only", "GET tw stamp/a"]);
+        assert_eq!(setup.read("tw/bundles/stamp/a.bundle"), "chinese!");
+        for shared in ["music/a", "body/a"] {
+            assert_eq!(
+                setup.inode(&format!("tw/bundles/{shared}.bundle")),
+                setup.inode(&format!("jp/bundles/{shared}.bundle")),
+            );
+        }
+        assert_eq!(setup.published("tw").in_scope, 4);
+        assert_eq!(setup.update("tw", "").await.1, [""; 0]);
+
+        // jp moves on. A bundle shared by content stays what tw's catalogue
+        // lists, without a download; one shared by name follows jp.
+        setup.serve(
+            "jp",
+            &[
+                ("music/a", bundle(10, "newer")),
+                ("body/a", bundle(31, "jp body 2")),
+            ],
+        );
+        setup.update("jp", "2").await;
+        assert_eq!(setup.read("tw/bundles/body/a.bundle"), "jp body");
+
+        let (_, requests) = setup.update("tw", "").await;
+
+        assert_eq!(requests, [""; 0]);
+        assert_eq!(setup.read("tw/bundles/music/a.bundle"), "same");
+        assert_eq!(setup.read("tw/bundles/body/a.bundle"), "jp body 2");
+    }
+
+    #[tokio::test]
+    async fn an_own_copy_gives_way_once_the_other_region_has_the_bundle() {
+        let setup = Setup::new().await;
+        for region in ["jp", "tw"] {
+            setup.serve(region, &[("music/a", bundle(1, "same"))]);
+        }
+        let (_, requests) = setup.update("tw", "").await;
+        assert_eq!(requests, ["GET tw music/a"]);
+        setup.update("jp", "1").await;
+
+        let (_, requests) = setup.update("tw", "").await;
+
+        assert_eq!(requests, [""; 0]);
+        let shared = setup.inode("jp/bundles/music/a.bundle");
+        assert_eq!(setup.inode("tw/bundles/music/a.bundle"), shared);
+
+        // Without tw's ledger the link is made again over itself; no temporary
+        // name is left behind.
+        std::fs::remove_file(setup.path("tw.raw_bundles.json")).unwrap();
+        assert_eq!(setup.update("tw", "").await.1, [""; 0]);
+        let files = std::fs::read_dir(setup.path("tw/bundles/music")).unwrap();
+        assert_eq!(files.count(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_shared_file_that_is_not_the_recorded_one_is_not_linked() {
+        let setup = Setup::new().await;
+        for region in ["jp", "tw"] {
+            setup.serve(region, &[("music/a", bundle(1, "same"))]);
+        }
+        setup.update("jp", "1").await;
+        // As if a jp job had replaced the file and not saved its ledger yet.
+        std::fs::write(setup.path("jp/bundles/music/a.bundle"), "being replaced").unwrap();
+
+        let (_, requests) = setup.update("tw", "").await;
+
+        assert_eq!(requests, ["GET tw music/a"]);
+        assert_eq!(setup.read("tw/bundles/music/a.bundle"), "same");
+        // jp notices its own file, too.
+        assert_eq!(setup.update("jp", "1").await.1, ["GET jp music/a"]);
+    }
+
+    #[tokio::test]
+    async fn a_new_version_fetches_only_the_bundles_the_cdn_rebuilt() {
+        let setup = Setup::new().await;
+        setup.serve("jp", &[("a", bundle(1, "one")), ("b", bundle(2, "two"))]);
+        setup.update("jp", "1").await;
+        assert_eq!(setup.update("jp", "1").await.1, [""; 0]);
+
+        // The same rows, but other bytes for `b`.
+        setup.serve("jp", &[("a", bundle(1, "one")), ("b", bundle(2, "TWO"))]);
+        assert_eq!(setup.update("jp", "1").await.1, [""; 0]);
+        let (summary, requests) = setup.update("jp", "2").await;
+
+        assert_eq!(requests, ["GET jp b", "HEAD jp a", "HEAD jp b"]);
+        assert_eq!(summary.queued_downloads, 1);
+        assert_eq!(setup.read("jp/bundles/b.bundle"), "TWO");
+        assert_eq!(setup.update("jp", "2").await.1, [""; 0]);
+
+        // A prefetch job checks within a version as well.
+        setup.serve("jp", &[("a", bundle(1, "ONE")), ("b", bundle(2, "TWO"))]);
+        let summary = setup
+            .context("jp", "2", AssetUpdateMode::PrefetchRawBundles)
+            .prefetch_asset_bundles(&setup.config, None, None)
+            .await
+            .unwrap();
+        assert_eq!(summary.completed_downloads, 1);
+        assert_eq!(setup.requests(), ["GET jp a", "HEAD jp a", "HEAD jp b"]);
+        assert_eq!(setup.read("jp/bundles/a.bundle"), "ONE");
+
+        // A bundle that cannot be checked counts as a failure and keeps its file.
+        let broken = Bundle {
+            broken: true,
+            ..bundle(1, "ONE")
+        };
+        setup.serve("jp", &[("a", broken), ("b", bundle(2, "TWO"))]);
+        let (summary, _) = setup.update("jp", "3").await;
+        assert_eq!(summary.failed_downloads, 1);
+        assert_eq!(setup.read("jp/bundles/a.bundle"), "ONE");
+        assert_eq!(setup.published("jp").asset_version, "2");
+    }
+
+    #[tokio::test]
+    async fn the_catalogue_is_published_only_when_every_bundle_is_there() {
+        let setup = Setup::new().await;
+        let good = [("a", bundle(1, "one"))];
+        setup.serve("jp", &good);
+        setup.update("jp", "1").await;
+        let published = setup.published("jp");
+        assert_eq!(published.catalog, "catalogs/1.msgpack");
+        assert_eq!(published.asset_hash.as_deref(), Some("hash"));
+        let bytes = std::fs::read(setup.path("jp/catalogs/1.msgpack")).unwrap();
+        let catalogue = sekai_asset_pipeline::decode_asset_bundle_info(&bytes).unwrap();
+        assert!(catalogue.bundles.contains_key("a"));
+
+        let broken = Bundle {
+            broken: true,
+            ..bundle(2, "two")
+        };
+        setup.serve("jp", &[("a", bundle(1, "one")), ("b", broken)]);
+        let (summary, _) = setup.update("jp", "2").await;
+        assert_eq!(summary.failed_downloads, 1);
+        assert_eq!(setup.published("jp").asset_version, "1");
+        assert!(!setup.path("jp/catalogs/2.msgpack").exists());
+
+        // The previous catalogue stays; the one before it goes.
+        setup.serve("jp", &good);
+        for version in ["2", "2", "3"] {
+            setup.update("jp", version).await;
+        }
+        let published = setup.published("jp");
+        assert_eq!(published.catalog, "catalogs/3.msgpack");
+        let previous = published.previous_catalog.as_deref();
+        assert_eq!(previous, Some("catalogs/2.msgpack"));
+        let files = std::fs::read_dir(setup.path("jp/catalogs")).unwrap();
+        assert_eq!(files.count(), 2);
+
+        setup.serve("tw", &good);
+        setup.update("tw", "").await;
+        let published = setup.published("tw");
+        assert_eq!(published.asset_version, "6.4.0-r28");
+        assert_eq!(published.provider_version.as_deref(), Some("28"));
+    }
+
+    #[tokio::test]
+    async fn a_version_that_cannot_name_a_file_is_refused() {
+        let setup = Setup::new().await;
+        setup.serve("jp", &[("a", bundle(1, "one"))]);
+        let mut context = setup.context("jp", "..", AssetUpdateMode::Update);
+        context.load_raw_bundle_ledger().unwrap();
+        context.raw_catalog = Some(Arc::new(Vec::new()));
+        // Nothing planned yet: an interrupted run publishes nothing.
+        context.finish_raw_bundles().await.unwrap();
+        assert!(!setup.path("jp/current.json").exists());
+
+        let ledger = context.raw_bundle_ledger.as_ref().unwrap();
+        ledger.outstanding.store(0, Ordering::Release);
+        assert!(matches!(
+            context.finish_raw_bundles().await,
+            Err(AssetExecutionError::InvalidRawBundlePath { .. })
+        ));
+        assert!(is_published_catalog("catalogs/7.2.0.30.msgpack"));
+        for name in ["catalogs/../../x.msgpack", "x.msgpack", "catalogs/.msgpack"] {
+            assert!(!is_published_catalog(name), "{name}");
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_writes_report_the_cause_and_leave_nothing_behind() {
+        let files = tempdir().unwrap();
+        let target = files.path().join("dir/file");
+        assert!(matches!(
+            replace_file(&target, |_| Err(std::io::Error::other("full"))),
+            Err(AssetExecutionError::WriteRawBundle { .. })
+        ));
+        assert_eq!(
+            std::fs::read_dir(files.path().join("dir")).unwrap().count(),
+            0
+        );
+        std::fs::write(files.path().join("file"), b"").unwrap();
+        assert!(matches!(
+            replace_file(&files.path().join("file/below"), |_| Ok(())),
+            Err(AssetExecutionError::CreateRawBundleDir { .. })
+        ));
+
+        let mut setup = Setup::new().await;
+        let jp = setup.config.regions.get_mut("jp").unwrap();
+        jp.export.raw_bundles = Some(RawBundleExportConfig::default());
+        assert_eq!(
+            raw_bundle_root("jp", jp).unwrap(),
+            files
+                .path()
+                .join("jp/save/AssetBundles")
+                .strip_prefix(files.path())
+                .map(|tail| { setup.files.path().join(tail) })
+                .unwrap()
+        );
+        jp.paths.asset_save_dir = None;
+        assert!(matches!(
+            raw_bundle_root("jp", jp),
+            Err(AssetExecutionError::MissingAssetSaveDir { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn nothing_is_planned_or_saved_without_the_setting() {
+        let mut setup = Setup::new().await;
+        setup.serve("jp", &[("a", bundle(1, "one"))]);
+        setup
+            .config
+            .regions
+            .get_mut("jp")
+            .unwrap()
+            .export
+            .raw_bundles = None;
+
+        let (summary, requests) = setup.update("jp", "1").await;
+
+        assert_eq!((summary.queued_downloads, requests.len()), (0, 0));
+        assert!(!setup.path("jp.raw_bundles.json").exists());
+    }
+
+    #[test]
+    fn regions_sharing_a_record_directory_have_their_own_ledgers() {
+        assert_eq!(
+            ledger_path("/records/jp.json"),
+            Path::new("/records/jp.raw_bundles.json")
+        );
+        assert_ne!(
+            ledger_path("/records/jp.json"),
+            ledger_path("/records/en.json")
+        );
+    }
+}

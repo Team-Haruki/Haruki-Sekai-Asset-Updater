@@ -175,6 +175,8 @@ impl AssetExecutionContext {
             request: request.clone(),
             resolved_release,
             download_record_file: prepared.download_record_file.clone(),
+            raw_bundle_ledger: None,
+            raw_catalog: None,
         })
     }
 
@@ -188,12 +190,7 @@ impl AssetExecutionContext {
         // Resolved once, when the run was prepared.
         let record_path = self.download_record_file.clone();
         let mut downloaded_assets = load_download_record(&record_path)?;
-        let haruki_3d_downloaded_assets = self
-            .haruki_3d_download_record_path()
-            .map(load_download_record)
-            .transpose()?
-            .unwrap_or_default();
-        let can_reuse_haruki_3d_download_record = self.can_reuse_haruki_3d_download_record().await;
+        self.load_raw_bundle_ledger()?;
 
         Self::send_progress(
             &progress,
@@ -206,7 +203,7 @@ impl AssetExecutionContext {
         self.fetch_runtime_cookies_if_required().await?;
 
         self.ensure_not_cancelled(&cancel_flag)?;
-        let info = self.fetch_asset_bundle_info().await?;
+        let info = Arc::new(self.fetch_asset_bundle_info().await?);
         Self::send_progress(
             &progress,
             ExecutionProgressUpdate::Phase {
@@ -214,12 +211,10 @@ impl AssetExecutionContext {
                 message: "building download task list".to_string(),
             },
         );
-        let tasks = self.build_download_tasks(
-            &info,
-            &downloaded_assets,
-            &haruki_3d_downloaded_assets,
-            can_reuse_haruki_3d_download_record,
-        )?;
+        let tasks = self.build_download_tasks(&info, &downloaded_assets);
+        let tasks = self
+            .add_raw_bundle_tasks(app_config, tasks, &info, &cancel_flag)
+            .await?;
         let discovered_bundles = info.bundles.len();
         let queued_downloads = tasks.len();
         Self::send_progress(
@@ -235,6 +230,7 @@ impl AssetExecutionContext {
                 discovered = discovered_bundles,
                 "no new assets to download"
             );
+            self.finish_raw_bundles().await?;
             crate::core::asset_index::publish_after_update(
                 app_config,
                 &self.region_name,
@@ -258,7 +254,7 @@ impl AssetExecutionContext {
         drop(info);
 
         let mut completed = 0usize;
-        let mut completed_standard = 0usize;
+        let mut updated_record_entries = 0usize;
         let mut failed = 0usize;
         let mut pending_save_count = 0usize;
         let batch_save_size = app_config.execution.batch_save_size;
@@ -291,13 +287,6 @@ impl AssetExecutionContext {
         // every region/filter/storage string once per bundle.
         let app_config_cloned = Arc::new(app_config.clone());
         let execution_context = Arc::new(self.clone());
-        let haruki_3d_work_root = self.haruki_3d_work_asset_root();
-        let bundle_hash_index_path = self.haruki_3d_bundle_hash_index_path();
-        let bundle_hash_index = bundle_hash_index_path
-            .as_ref()
-            .map(load_download_record)
-            .transpose()?
-            .map(|record| Arc::new(std::sync::Mutex::new(record)));
         Self::send_progress(
             &progress,
             ExecutionProgressUpdate::Phase {
@@ -324,9 +313,7 @@ impl AssetExecutionContext {
             let app_config = app_config_cloned.clone();
             let progress = progress.clone();
             let cancel_flag = cancel_flag.clone();
-            let haruki_3d_work_root = haruki_3d_work_root.clone();
             let export_path_registry = export_path_registry.clone();
-            let bundle_hash_index = bundle_hash_index.clone();
             joins.spawn(async move {
                 let download_slot_wait_started = Instant::now();
                 let _permit = semaphore.acquire_owned().await.expect("semaphore closed");
@@ -337,8 +324,7 @@ impl AssetExecutionContext {
                 {
                     return (
                         task.bundle_path.clone(),
-                        task.revision.clone(),
-                        task.export_payloads,
+                        None,
                         Err(AssetExecutionError::Cancelled),
                     );
                 }
@@ -353,19 +339,18 @@ impl AssetExecutionContext {
                     },
                 );
                 let bundle_path = task.bundle_path.clone();
-                let bundle_hash = task.revision.clone();
-                let record_standard = task.export_payloads;
+                // Only a payload export enters the region's download record.
+                let record_revision = task.export_payloads.then(|| task.revision.clone());
                 let result = match ctx
                     .download_and_export_bundle_payloads(
                         &app_config,
                         &task,
                         &progress,
-                        haruki_3d_work_root.as_deref(),
                         &export_path_registry,
-                        bundle_hash_index.as_ref(),
                     )
                     .await
                 {
+                    Ok(None) => Ok(BundleWorkOutput::Completed),
                     Ok(Some(mut job)) if flat_pipeline_enabled() => {
                         // Flat mode: this worker finishes its own bundle instead of
                         // handing it to a second pool, so there is no queue between
@@ -399,7 +384,6 @@ impl AssetExecutionContext {
                         job._memory_permit = memory_permit.take();
                         Ok(BundleWorkOutput::NativePostProcess(Box::new(job)))
                     }
-                    Ok(None) => Ok(BundleWorkOutput::Completed),
                     Err(error) => Err(error),
                 };
                 let mut phase_ms = HashMap::new();
@@ -418,7 +402,7 @@ impl AssetExecutionContext {
                         phase_ms,
                     },
                 );
-                (bundle_path, bundle_hash, record_standard, result)
+                (bundle_path, record_revision, result)
             });
         };
 
@@ -454,23 +438,19 @@ impl AssetExecutionContext {
                             None
                         }
                     };
-                    if let Some((bundle_path, bundle_hash, record_standard, result)) = completed_task {
+                    if let Some((bundle_path, record_revision, result)) = completed_task {
                       match result {
                        Ok(BundleWorkOutput::Completed) => {
-                            Self::record_completed_bundle(
+                            self.record_completed_bundle(
                                 &progress,
                                 &record_path,
                                 &mut downloaded_assets,
                                 &mut completed,
-                                &mut completed_standard,
+                                &mut updated_record_entries,
                                 &mut pending_save_count,
                                 batch_save_size,
-                                &self.region_name,
-                                bundle_hash_index_path.as_ref(),
-                                bundle_hash_index.as_ref(),
                                 bundle_path,
-                                bundle_hash,
-                                record_standard,
+                                record_revision,
                             )
                             .await;
                         }
@@ -537,7 +517,7 @@ impl AssetExecutionContext {
                                         ]),
                                     },
                                 );
-                                (bundle_path, bundle_hash, true, result)
+                                (bundle_path, Some(bundle_hash), result)
                             });
                         }
                        Err(AssetExecutionError::Cancelled) => {
@@ -568,7 +548,7 @@ impl AssetExecutionContext {
                     }
                 }
                 Some(result) = post_process_joins.join_next(), if !post_process_joins.is_empty() => {
-                    let (bundle_path, bundle_hash, record_standard, result) = match result {
+                    let (bundle_path, record_revision, result) = match result {
                         Ok(tuple) => tuple,
                         Err(join_err) => {
                             // Post-process sub-task panicked or was aborted: count as failed
@@ -584,20 +564,16 @@ impl AssetExecutionContext {
                     };
                     match result {
                         Ok(()) => {
-                            Self::record_completed_bundle(
+                            self.record_completed_bundle(
                                 &progress,
                                 &record_path,
                                 &mut downloaded_assets,
                                 &mut completed,
-                                &mut completed_standard,
+                                &mut updated_record_entries,
                                 &mut pending_save_count,
                                 batch_save_size,
-                                &self.region_name,
-                                bundle_hash_index_path.as_ref(),
-                                bundle_hash_index.as_ref(),
                                 bundle_path,
-                                bundle_hash,
-                                record_standard,
+                                record_revision,
                             )
                             .await;
                         }
@@ -636,11 +612,9 @@ impl AssetExecutionContext {
         );
         // Persist the record BEFORE honoring cancellation: every bundle that finished already ran
         // its export/upload side effects, so dropping them here would force a redundant re-run.
-        Self::save_bundle_hash_index_checkpoint(
-            bundle_hash_index_path.as_ref(),
-            bundle_hash_index.as_ref(),
-        )
-        .await?;
+        // A raw export that cannot be published fails the job, but only after the payload
+        // export has been recorded and followed up.
+        let raw_bundles = self.finish_raw_bundles().await;
         Self::save_download_record_on_blocking_thread(record_path.clone(), &mut downloaded_assets)
             .await?;
         Self::send_progress(
@@ -682,6 +656,7 @@ impl AssetExecutionContext {
             &cancel_flag,
         )
         .await?;
+        raw_bundles?;
         Ok(ExecutionSummary {
             discovered_bundles,
             queued_downloads,
@@ -689,7 +664,7 @@ impl AssetExecutionContext {
             failed_downloads: failed,
             // Number of record entries actually added/updated this run (not the whole record size),
             // keeping the semantics consistent with the empty-task early-return path above.
-            updated_record_entries: completed_standard,
+            updated_record_entries,
             chart_hash_sync_performed,
         })
     }
@@ -710,29 +685,26 @@ impl AssetExecutionContext {
 
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn record_completed_bundle(
+        &self,
         progress: &Option<UnboundedSender<ExecutionProgressUpdate>>,
         record_path: &str,
         downloaded_assets: &mut DownloadRecord,
         completed: &mut usize,
-        completed_standard: &mut usize,
+        updated_record_entries: &mut usize,
         pending_save_count: &mut usize,
         batch_save_size: usize,
-        region_name: &str,
-        bundle_hash_index_path: Option<&PathBuf>,
-        bundle_hash_index: Option<&Arc<std::sync::Mutex<DownloadRecord>>>,
         bundle_path: String,
-        bundle_hash: String,
-        record_standard: bool,
+        record_revision: Option<String>,
     ) {
         *completed += 1;
-        if record_standard {
-            *completed_standard += 1;
-            downloaded_assets.insert(bundle_path.clone(), bundle_hash);
+        if let Some(revision) = record_revision {
+            *updated_record_entries += 1;
+            downloaded_assets.insert(bundle_path.clone(), revision);
         }
         *pending_save_count += 1;
         if progress.is_none() {
             tracing::info!(
-                region = %region_name,
+                region = %self.region_name,
                 bundle = %bundle_path,
                 completed = *completed,
                 "bundle completed"
@@ -746,23 +718,17 @@ impl AssetExecutionContext {
         );
         if batch_save_size > 0 && *pending_save_count >= batch_save_size {
             tracing::info!(
-                region = %region_name,
+                region = %self.region_name,
                 batch = *pending_save_count,
                 "batch-flushing download record"
             );
-            let save_result = match Self::save_bundle_hash_index_checkpoint(
-                bundle_hash_index_path,
-                bundle_hash_index,
+            let save_result = match Self::save_download_record_on_blocking_thread(
+                record_path.to_string(),
+                downloaded_assets,
             )
             .await
             {
-                Ok(()) => {
-                    Self::save_download_record_on_blocking_thread(
-                        record_path.to_string(),
-                        downloaded_assets,
-                    )
-                    .await
-                }
+                Ok(()) => self.checkpoint_raw_bundles().await,
                 Err(error) => Err(error),
             };
             match save_result {
@@ -773,7 +739,7 @@ impl AssetExecutionContext {
                     },
                 ),
                 Err(err) => tracing::warn!(
-                    region = %region_name,
+                    region = %self.region_name,
                     error = %err,
                     "mid-run batch save of download record failed; will retry at end"
                 ),
@@ -799,36 +765,6 @@ impl AssetExecutionContext {
         result
             .map_err(|panic| AssetExecutionError::BlockingTask(blocking_panic_message(panic)))?
             .map_err(AssetExecutionError::from)
-    }
-
-    pub(super) async fn save_owned_download_record_on_blocking_thread(
-        record_path: String,
-        downloaded_assets: DownloadRecord,
-    ) -> Result<(), AssetExecutionError> {
-        tokio::task::spawn_blocking(move || save_download_record(record_path, &downloaded_assets))
-            .await
-            .map_err(|source| AssetExecutionError::BlockingTask(source.to_string()))?
-            .map_err(AssetExecutionError::from)
-    }
-
-    pub(super) async fn save_bundle_hash_index_checkpoint(
-        path: Option<&PathBuf>,
-        index: Option<&Arc<std::sync::Mutex<DownloadRecord>>>,
-    ) -> Result<(), AssetExecutionError> {
-        let (Some(path), Some(index)) = (path, index) else {
-            return Ok(());
-        };
-        let record = index
-            .lock()
-            .map_err(|_| {
-                AssetExecutionError::BlockingTask("bundle hash index lock poisoned".to_string())
-            })?
-            .clone();
-        Self::save_owned_download_record_on_blocking_thread(
-            path.to_string_lossy().into_owned(),
-            record,
-        )
-        .await
     }
 
     pub(super) async fn finish_native_bundle_post_process(
@@ -987,7 +923,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn memory_limiter_checkpoint_and_completion_helpers_cover_edge_cases() {
+    async fn memory_limiter_and_completion_helpers_cover_edge_cases() {
         assert_eq!(super::bytes_to_units(0), 1);
         assert_eq!(super::bytes_to_units(1024 * 1024 + 1), 2);
         assert_eq!(
@@ -1014,49 +950,34 @@ mod tests {
         assert_eq!(permit.num_permits(), 2);
         drop(permit);
 
-        assert!(
-            AssetExecutionContext::save_bundle_hash_index_checkpoint(None, None)
-                .await
-                .is_ok()
-        );
         let dir = tempdir().unwrap();
-        let index_path = dir.path().join("index.json");
-        let index = Arc::new(std::sync::Mutex::new(DownloadRecord::from([(
-            "bundle".to_string(),
-            "hash".to_string(),
-        )])));
-        AssetExecutionContext::save_bundle_hash_index_checkpoint(Some(&index_path), Some(&index))
-            .await
-            .unwrap();
-        assert_eq!(
-            crate::core::download_records::load_download_record(&index_path)
-                .unwrap()
-                .len(),
-            1
-        );
-
         let record_path = dir.path().join("record.json");
         let mut record = DownloadRecord::new();
         let mut completed = 0;
-        let mut completed_standard = 0;
         let mut pending = 0;
-        AssetExecutionContext::record_completed_bundle(
-            &None,
-            &record_path.to_string_lossy(),
-            &mut record,
-            &mut completed,
-            &mut completed_standard,
-            &mut pending,
-            1,
-            "jp",
-            Some(&index_path),
-            Some(&index),
-            "start/test".to_string(),
-            "revision".to_string(),
-            true,
+        let (config, request) =
+            execution_config(std::net::SocketAddr::from(([127, 0, 0, 1], 1)), dir.path());
+        let context = AssetExecutionContext::new(
+            &config,
+            &prepare_asset_run(&config, &request).unwrap(),
+            &request,
         )
-        .await;
-        assert_eq!((completed, completed_standard, pending), (1, 1, 0));
+        .unwrap();
+        let mut updated = 0;
+        context
+            .record_completed_bundle(
+                &None,
+                &record_path.to_string_lossy(),
+                &mut record,
+                &mut completed,
+                &mut updated,
+                &mut pending,
+                1,
+                "start/test".to_string(),
+                Some("revision".to_string()),
+            )
+            .await;
+        assert_eq!((completed, updated, pending), (1, 1, 0));
         assert_eq!(
             record.get("start/test").map(String::as_str),
             Some("revision")
@@ -1297,6 +1218,78 @@ mod tests {
         server.abort();
     }
 
+    /// The raw export reaches bundles the region's filters leave out, keeps
+    /// them out of the region's record, and downloads each revision once.
+    #[tokio::test]
+    async fn raw_bundles_outside_the_filters_are_exported_once() {
+        let temp = tempdir().unwrap();
+        let bundle = text_asset_unity_fs_bundle("hello", b"raw");
+        let (addr, server, _info) = serve(vec![
+            ("start/text", bundle.clone()),
+            ("live_pv/model/a", bundle.clone()),
+        ]);
+        let (mut config, mut request) = execution_config(addr, temp.path());
+        config.regions.get_mut("jp").unwrap().export.raw_bundles =
+            Some(crate::core::config::RawBundleExportConfig {
+                include: vec!["^live_pv/".to_string()],
+                ..Default::default()
+            });
+        let executor = |request: &AssetUpdateRequest| {
+            AssetExecutionContext::new(
+                &config,
+                &prepare_asset_run(&config, request).unwrap(),
+                request,
+            )
+            .unwrap()
+        };
+
+        let first = executor(&request)
+            .execute(&config, None, None)
+            .await
+            .unwrap();
+        assert_eq!((first.completed_downloads, first.failed_downloads), (2, 0));
+        assert_eq!(first.updated_record_entries, 1);
+        let raw = temp
+            .path()
+            .join("exports/AssetBundles/live_pv/model/a.bundle");
+        assert_eq!(std::fs::read(&raw).unwrap(), bundle);
+        let load = |name: &str| {
+            crate::core::download_records::load_download_record(temp.path().join(name)).unwrap()
+        };
+        assert!(load("record.json").keys().eq(["start/text"]));
+        let raw_ledger =
+            std::fs::read_to_string(temp.path().join("record.raw_bundles.json")).unwrap();
+        assert!(raw_ledger.contains("live_pv/model/a") && !raw_ledger.contains("start/text"));
+
+        let again = executor(&request)
+            .execute(&config, None, None)
+            .await
+            .unwrap();
+        assert_eq!(again.queued_downloads, 0);
+
+        // Without a bundle cache a prefetch is the raw export alone.
+        request.mode = AssetUpdateMode::PrefetchRawBundles;
+        let current = executor(&request)
+            .prefetch_asset_bundles(&config, None, None)
+            .await
+            .unwrap();
+        assert_eq!(current.queued_downloads, 0);
+        std::fs::remove_file(&raw).unwrap();
+        config.execution.batch_save_size = 1;
+        let restored = AssetExecutionContext::new(
+            &config,
+            &prepare_asset_run(&config, &request).unwrap(),
+            &request,
+        )
+        .unwrap()
+        .prefetch_asset_bundles(&config, None, None)
+        .await
+        .unwrap();
+        assert_eq!(restored.completed_downloads, 1);
+        assert_eq!(std::fs::read(&raw).unwrap(), bundle);
+        server.abort();
+    }
+
     #[tokio::test]
     async fn provider_adapter_validates_release_profile_crypto_and_cookie_modes() {
         let temp = tempdir().unwrap();
@@ -1306,16 +1299,10 @@ mod tests {
         let mut context = AssetExecutionContext::new(&config, &prepared, &request).unwrap();
         assert!(!context.requires_cookies());
         context.fetch_runtime_cookies_if_required().await.unwrap();
-        let disabled_3d = context
-            .clone()
-            .run_haruki_3d_background_export(&config, None, None)
-            .await
-            .unwrap();
-        assert_eq!(disabled_3d.matched_bundles, 0);
         let task = super::super::model::DownloadTask {
             priority: 0,
             export_payloads: true,
-            stage_haruki_3d: false,
+            raw_content: None,
             bundle: sekai_asset_pipeline::ResolvedBundle {
                 bundle_path: "start/a".to_string(),
                 download_path: "start/a".to_string(),

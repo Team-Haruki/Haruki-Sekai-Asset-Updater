@@ -3,15 +3,23 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use opendal::Operator;
+use serde::de::DeserializeOwned;
+use serde::Serialize;
 
 use crate::core::errors::DownloadRecordError;
 
 pub type DownloadRecord = BTreeMap<String, String>;
 
 pub fn load_download_record(path: impl AsRef<Path>) -> Result<DownloadRecord, DownloadRecordError> {
-    let path = path.as_ref();
+    load_record(path.as_ref())
+}
+
+/// Reads a JSON record, starting from an empty one when it is missing or corrupt.
+pub(crate) fn load_record<T: DeserializeOwned + Default>(
+    path: &Path,
+) -> Result<T, DownloadRecordError> {
     match std::fs::read(path) {
-        Ok(bytes) => match parse_download_record(path, &bytes) {
+        Ok(bytes) => match parse_record(path, &bytes) {
             Ok(record) => Ok(record),
             Err(err) => {
                 // A corrupt record (e.g. a truncated write from a previous crash) must not brick
@@ -25,10 +33,10 @@ pub fn load_download_record(path: impl AsRef<Path>) -> Result<DownloadRecord, Do
                     "download record is corrupt; backing it up and starting from an empty record"
                 );
                 let _ = std::fs::rename(path, &backup);
-                Ok(BTreeMap::new())
+                Ok(T::default())
             }
         },
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(BTreeMap::new()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(T::default()),
         Err(source) => Err(DownloadRecordError::Read {
             path: path.to_path_buf(),
             source,
@@ -40,14 +48,21 @@ pub fn save_download_record(
     path: impl AsRef<Path>,
     record: &DownloadRecord,
 ) -> Result<(), DownloadRecordError> {
-    let path = path.as_ref();
+    save_record(path.as_ref(), record)
+}
+
+/// Replaces a JSON record atomically.
+pub(crate) fn save_record<T: Serialize>(
+    path: &Path,
+    record: &T,
+) -> Result<(), DownloadRecordError> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|source| DownloadRecordError::CreateParent {
             path: path.to_path_buf(),
             source,
         })?;
     }
-    let data = serialize_download_record(path, record)?;
+    let data = serialize_record(path, record)?;
 
     // Write to a unique sibling temp file then atomically rename into place. A crash, full disk, or
     // kill mid-write can no longer leave a truncated record that would fail every subsequent run.
@@ -75,7 +90,10 @@ pub fn parse_download_record(
     path: impl AsRef<Path>,
     bytes: &[u8],
 ) -> Result<DownloadRecord, DownloadRecordError> {
-    let path = path.as_ref();
+    parse_record(path.as_ref(), bytes)
+}
+
+fn parse_record<T: DeserializeOwned>(path: &Path, bytes: &[u8]) -> Result<T, DownloadRecordError> {
     sonic_rs::from_slice(bytes).map_err(|source| DownloadRecordError::Parse {
         path: path.to_path_buf(),
         source,
@@ -86,7 +104,10 @@ pub fn serialize_download_record(
     path: impl AsRef<Path>,
     record: &DownloadRecord,
 ) -> Result<Vec<u8>, DownloadRecordError> {
-    let path = path.as_ref();
+    serialize_record(path.as_ref(), record)
+}
+
+fn serialize_record<T: Serialize>(path: &Path, record: &T) -> Result<Vec<u8>, DownloadRecordError> {
     sonic_rs::to_vec_pretty(record).map_err(|source| DownloadRecordError::Serialize {
         path: path.to_path_buf(),
         source,

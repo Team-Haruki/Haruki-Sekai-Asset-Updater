@@ -7,7 +7,8 @@ use reqwest::header::{
     USER_AGENT,
 };
 use sekai_asset_pipeline::{
-    decrypt_asset_bundle_info, AssetBundleInfo, ProviderKind, ResolvedRelease,
+    decode_asset_bundle_info, decrypt_asset_bundle_info_bytes, AssetBundleInfo, ProviderKind,
+    ResolvedRelease,
 };
 
 use crate::options::HttpVersion;
@@ -176,16 +177,34 @@ impl SekaiAssetClient {
         release: &ResolvedRelease,
         crypto: ManifestCrypto<'_>,
     ) -> Result<AssetBundleInfo, ClientError> {
+        let (info, _) = self.fetch_manifest_with_bytes(release, crypto).await?;
+        Ok(info)
+    }
+
+    /// The manifest and the decrypted MessagePack it was parsed from.
+    pub async fn fetch_manifest_with_bytes(
+        &self,
+        release: &ResolvedRelease,
+        crypto: ManifestCrypto<'_>,
+    ) -> Result<(AssetBundleInfo, Vec<u8>), ClientError> {
         let url = self
             .endpoint
             .render_asset_info_url(release, &cache_buster_jst());
         let body = self.get_bytes(&url, self.max_manifest_bytes).await?;
-        decrypt_asset_bundle_info(crypto.aes_key_hex, crypto.aes_iv_hex, &body)
-            .map_err(ClientError::from)
+        let bytes = decrypt_asset_bundle_info_bytes(crypto.aes_key_hex, crypto.aes_iv_hex, &body)?;
+        Ok((decode_asset_bundle_info(&bytes)?, bytes))
     }
 
     pub(crate) async fn send_get(&self, url: &str) -> Result<reqwest::Response, ClientError> {
-        let mut request = self.http.get(url);
+        self.send(reqwest::Method::GET, url).await
+    }
+
+    pub(crate) async fn send(
+        &self,
+        method: reqwest::Method,
+        url: &str,
+    ) -> Result<reqwest::Response, ClientError> {
+        let mut request = self.http.request(method, url);
         if let Some(cookie) = &self.cookie {
             request = request.header(COOKIE, cookie);
         }

@@ -3,7 +3,6 @@
 //! This file is the jobs module entry point; the submodules below hold the implementation.
 
 mod failure;
-mod haruki_3d;
 mod manager;
 mod progress;
 mod runner;

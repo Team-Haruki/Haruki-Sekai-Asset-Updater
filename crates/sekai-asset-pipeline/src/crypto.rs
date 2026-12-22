@@ -37,6 +37,25 @@ pub fn decrypt_asset_bundle_info(
     aes_iv_hex: &str,
     content: &[u8],
 ) -> Result<AssetBundleInfo, PipelineError> {
+    decode_asset_bundle_info(&decrypt_asset_bundle_info_bytes(
+        aes_key_hex,
+        aes_iv_hex,
+        content,
+    )?)
+}
+
+/// Parses the MessagePack that [`decrypt_asset_bundle_info_bytes`] returns.
+pub fn decode_asset_bundle_info(bytes: &[u8]) -> Result<AssetBundleInfo, PipelineError> {
+    rmp_serde::from_slice::<AssetBundleInfo>(bytes)
+        .map_err(|error| PipelineError::AssetInfoDecode(error.to_string()))
+}
+
+/// The decrypted manifest as the game's own MessagePack, unparsed.
+pub fn decrypt_asset_bundle_info_bytes(
+    aes_key_hex: &str,
+    aes_iv_hex: &str,
+    content: &[u8],
+) -> Result<Vec<u8>, PipelineError> {
     if content.is_empty() {
         return Err(PipelineError::EmptyEncryptedContent);
     }
@@ -74,8 +93,9 @@ pub fn decrypt_asset_bundle_info(
         }
     };
 
-    rmp_serde::from_slice::<AssetBundleInfo>(decrypted)
-        .map_err(|error| PipelineError::AssetInfoDecode(error.to_string()))
+    let length = decrypted.len();
+    buffer.truncate(length);
+    Ok(buffer)
 }
 
 type Aes128CbcDec = cbc::Decryptor<aes::Aes128>;
