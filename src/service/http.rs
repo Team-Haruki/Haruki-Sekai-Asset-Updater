@@ -21,6 +21,7 @@ use crate::service::app_versions::{
 use crate::service::costume_master::{CostumeMasterHealth, CostumeMasterSync};
 use crate::service::jobs::{JobListSummary, JobManager};
 use crate::service::logging::access_log_middleware;
+use crate::service::packed_bundles::{BundlePacker, BundlePackerHealth};
 
 #[derive(Clone)]
 pub struct AppState {
@@ -28,6 +29,7 @@ pub struct AppState {
     jobs: JobManager,
     app_versions: AppVersionManager,
     costume_master: CostumeMasterSync,
+    bundle_packer: BundlePacker,
 }
 
 impl AppState {
@@ -37,11 +39,13 @@ impl AppState {
         let jobs = JobManager::with_versions(config.clone(), versions.clone());
         let app_versions = AppVersionManager::new(config.clone(), versions, jobs.clone());
         let costume_master = CostumeMasterSync::new(config.clone());
+        let bundle_packer = BundlePacker::new(config.clone());
         Self {
             config,
             jobs,
             app_versions,
             costume_master,
+            bundle_packer,
         }
     }
 
@@ -55,6 +59,10 @@ impl AppState {
 
     pub fn costume_master(&self) -> &CostumeMasterSync {
         &self.costume_master
+    }
+
+    pub fn bundle_packer(&self) -> &BundlePacker {
+        &self.bundle_packer
     }
 }
 
@@ -90,6 +98,8 @@ struct HealthResponse {
     app_version_sync: Option<SyncHealth>,
     #[serde(skip_serializing_if = "Option::is_none")]
     costume_master: Option<CostumeMasterHealth>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    packed_bundles: Option<BundlePackerHealth>,
 }
 
 async fn healthz(State(state): State<AppState>) -> Json<HealthResponse> {
@@ -100,6 +110,7 @@ async fn healthz(State(state): State<AppState>) -> Json<HealthResponse> {
         enabled_regions: state.config.enabled_regions(),
         app_version_sync: state.app_versions.health().await,
         costume_master: state.costume_master.health().await,
+        packed_bundles: state.bundle_packer.health(),
     })
 }
 

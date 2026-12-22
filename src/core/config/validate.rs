@@ -136,6 +136,32 @@ pub(super) fn validate_costume_master(config: &AppConfig) -> Result<(), ConfigEr
     Ok(())
 }
 
+pub(super) fn validate_packed_bundles(config: &AppConfig) -> Result<(), ConfigError> {
+    let settings = &config.packed_bundles;
+    if !settings.enabled {
+        return Ok(());
+    }
+    let invalid = |field: &str, value: &str, expected: &str| {
+        Err(ConfigError::InvalidValue {
+            field: format!("packed_bundles.{field}"),
+            value: value.to_string(),
+            expected: expected.to_string(),
+        })
+    };
+    if settings.interval_secs == 0 {
+        return invalid("interval_secs", "0", "a positive number of seconds");
+    }
+    if settings.concurrency == 0 {
+        return invalid("concurrency", "0", "at least one bundle at a time");
+    }
+    if config.costume_catalog_regions().next().is_none() {
+        let expected = "an enabled region with `catalog_dir` and `costume_catalog` in \
+                        `export.raw_bundles`";
+        return invalid("enabled", "true", expected);
+    }
+    Ok(())
+}
+
 pub(super) fn validate_auth_config(auth: &AuthConfig) -> Result<(), ConfigError> {
     if !auth.enabled {
         return Ok(());
@@ -527,6 +553,31 @@ mod tests {
         assert_eq!(parsed.interval_secs, 60);
         assert!(parsed.auto_submit);
         assert_eq!(parsed.state_file, "./Data/runtime-versions.json");
+    }
+
+    #[test]
+    fn packed_bundles_need_a_costume_catalogue() {
+        let mut config = AppConfig::default();
+        assert!(config.validate().is_ok(), "disabled by default");
+        config.packed_bundles.enabled = true;
+        let error = |config: &AppConfig| validate_packed_bundles(config).unwrap_err().to_string();
+        assert!(error(&config).contains("packed_bundles.enabled"));
+
+        let mut region = RegionConfig {
+            enabled: true,
+            ..RegionConfig::default()
+        };
+        region.export.raw_bundles = Some(RawBundleExportConfig {
+            catalog_dir: Some("jp".to_string()),
+            costume_catalog: vec!["^shader/".to_string()],
+            ..Default::default()
+        });
+        config.regions.insert("jp".to_string(), region);
+        validate_packed_bundles(&config).unwrap();
+        config.packed_bundles.concurrency = 0;
+        assert!(error(&config).contains("packed_bundles.concurrency"));
+        config.packed_bundles.interval_secs = 0;
+        assert!(error(&config).contains("packed_bundles.interval_secs"));
     }
 
     #[test]

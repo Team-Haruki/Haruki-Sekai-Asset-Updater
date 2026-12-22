@@ -13,6 +13,7 @@ use flate2::write::GzEncoder;
 use flate2::Compression;
 use serde::{Deserialize, Serialize};
 
+use crate::core::config::RegionConfig;
 use crate::core::download_records::{load_record, save_record};
 use crate::core::errors::AssetExecutionError;
 
@@ -41,10 +42,33 @@ pub(crate) struct PublishedCatalog {
     /// The directory with the smaller files per character, with a final `/`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub compact_master: Option<String>,
+    /// The directory with the bundles of the costume catalogue as brotli files,
+    /// with a final `/`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub packed_bundles: Option<String>,
     pub in_scope: usize,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub missing: Vec<String>,
     pub finished_at: String,
+}
+
+/// The directory of a region's raw bundles.
+pub(crate) fn raw_bundle_root(
+    region_name: &str,
+    region: &RegionConfig,
+) -> Result<PathBuf, AssetExecutionError> {
+    let output_dir = region
+        .export
+        .raw_bundles
+        .as_ref()
+        .and_then(|raw_bundles| raw_bundles.output_dir.as_deref());
+    match (output_dir, &region.paths.asset_save_dir) {
+        (Some(output_dir), _) => Ok(PathBuf::from(output_dir)),
+        (None, Some(asset_save_dir)) => Ok(Path::new(asset_save_dir).join("AssetBundles")),
+        (None, None) => Err(AssetExecutionError::MissingAssetSaveDir {
+            region: region_name.to_string(),
+        }),
+    }
 }
 
 /// Rewrites `<catalog_dir>/current.json` if `change` alters it. Returns what the
