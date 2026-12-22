@@ -302,11 +302,11 @@ Such a job reads both platforms' catalogues, and a Nuverse region's `current.jso
 names the release that platform is at. If the other platform's catalogue cannot be
 fetched, the ordinary export is finished first and the job then fails.
 
-Which platform to choose depends on the reader. The bundles have the same names and
-dependencies on both and take up about the same space. The main difference is the
-shaders: iOS bundles carry only Metal programs, Android ones Vulkan and OpenGL ES.
-Some textures and meshes are also stored in another format. A Unity player built for
-one of the two platforms loads only its own.
+Which platform to choose depends on the reader. The bundles have the same names on
+both, nearly the same dependencies, and take up about the same space. The main
+difference is the shaders: iOS bundles carry only Metal programs, Android ones Vulkan
+and OpenGL ES. Some textures and meshes are also stored in another format. A Unity
+player built for one of the two platforms loads only its own.
 
 Several regions can share one copy of what they have in common. A region with
 `share_with: ["jp"]` hard-links every bundle that jp has already exported with the
