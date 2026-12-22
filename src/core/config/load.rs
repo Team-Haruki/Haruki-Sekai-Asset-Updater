@@ -14,12 +14,12 @@ use super::env::{
     resolve_concurrency_env_overrides, resolve_config_secret_env_overrides,
     resolve_resource_env_overrides,
 };
-use super::schema::{AppConfig, ConcurrencyConfig, CURRENT_CONFIG_VERSION};
+use super::schema::{AppConfig, ConcurrencyConfig, RegionConfig, CURRENT_CONFIG_VERSION};
 use super::tuning::available_cpu_count;
 use super::validate::{
     validate_app_version_sync, validate_asset_studio_read_kinds, validate_auth_config,
-    validate_costume_master, validate_region_names, validate_regions, validate_runtime_settings,
-    warn_media_fallback_backend_options,
+    validate_costume_master, validate_packed_bundles, validate_region_names, validate_regions,
+    validate_runtime_settings, warn_media_fallback_backend_options,
 };
 
 const CONFIG_URI_ENV: &str = "HARUKI_CONFIG_URI";
@@ -125,6 +125,7 @@ impl AppConfig {
         validate_auth_config(&self.server.auth)?;
         validate_app_version_sync(&self.app_version_sync)?;
         validate_costume_master(self)?;
+        validate_packed_bundles(self)?;
         validate_regions(self)?;
         validate_asset_studio_read_kinds(&self.backends.asset_studio.read_kinds)?;
         warn_media_fallback_backend_options(&self.backends.media);
@@ -152,6 +153,16 @@ impl AppConfig {
             .iter()
             .filter_map(|(name, region)| region.enabled.then_some(name.clone()))
             .collect()
+    }
+
+    /// The enabled regions that publish a costume catalogue.
+    pub(crate) fn costume_catalog_regions(&self) -> impl Iterator<Item = (&str, &RegionConfig)> {
+        self.regions.iter().filter_map(|(name, region)| {
+            let raw_bundles = region.export.raw_bundles.as_ref()?;
+            let is_published =
+                raw_bundles.catalog_dir.is_some() && !raw_bundles.costume_catalog.is_empty();
+            (region.enabled && is_published).then_some((name.as_str(), region))
+        })
     }
 
     /// The enabled regions that publish a raw-bundle catalogue, and where.

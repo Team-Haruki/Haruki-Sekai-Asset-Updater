@@ -9,6 +9,7 @@ pub mod download_records;
 pub mod errors;
 pub mod git_sync;
 pub mod models;
+pub(crate) mod packed_bundles;
 pub mod pipeline;
 pub(crate) mod published_files;
 pub mod regions;

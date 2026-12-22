@@ -29,6 +29,7 @@ pub struct AppConfig {
     pub git_sync: GitSyncConfig,
     pub app_version_sync: AppVersionSyncConfig,
     pub costume_master: CostumeMasterConfig,
+    pub packed_bundles: PackedBundlesConfig,
     pub regions: BTreeMap<String, RegionConfig>,
 }
 
@@ -46,6 +47,7 @@ impl Default for AppConfig {
             git_sync: GitSyncConfig::default(),
             app_version_sync: AppVersionSyncConfig::default(),
             costume_master: CostumeMasterConfig::default(),
+            packed_bundles: PackedBundlesConfig::default(),
             regions: BTreeMap::new(),
         }
     }
@@ -675,6 +677,29 @@ impl Default for CostumeMasterConfig {
             interval_secs: 300,
             request_timeout_secs: 60,
             cache_dir: "./Data/costume-master".to_string(),
+        }
+    }
+}
+
+/// Keeps a brotli copy of every bundle in a costume catalogue, in
+/// `<catalog_dir>/packed/`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct PackedBundlesConfig {
+    pub enabled: bool,
+    /// Seconds between two looks for new bundles.
+    pub interval_secs: u64,
+    /// How many bundles to compress at the same time. Each takes a CPU core
+    /// and up to 200 MB of memory.
+    pub concurrency: usize,
+}
+
+impl Default for PackedBundlesConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            interval_secs: 300,
+            concurrency: 2,
         }
     }
 }

@@ -17,13 +17,13 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::model::{AssetExecutionContext, BundleFetch, DownloadTask};
-use crate::core::config::{
-    AppConfig, GamePlatform, RawBundleExportConfig, RegionConfig, RegionProviderConfig,
-};
+use crate::core::config::{AppConfig, GamePlatform, RawBundleExportConfig, RegionProviderConfig};
 use crate::core::download_records::{load_record, save_record};
 use crate::core::errors::AssetExecutionError;
 use crate::core::models::AssetUpdateMode;
-use crate::core::published_files::{gzip_path, publish_file, replace_file, update_current};
+use crate::core::published_files::{
+    gzip_path, publish_file, raw_bundle_root, replace_file, update_current,
+};
 use crate::core::regions::{compile_patterns, matches_any};
 use sekai_asset_client::ClientError;
 use sekai_asset_pipeline::{AssetBundleDetail, AssetBundleInfo, ResolvedRelease};
@@ -147,24 +147,6 @@ fn ledger_path(download_record_file: &str, platform: GamePlatform) -> PathBuf {
 /// `hash` fields cannot be compared: Nuverse catalogues leave it empty.
 fn content_key(detail: &AssetBundleDetail) -> String {
     format!("{}-{}", detail.crc, detail.file_size)
-}
-
-fn raw_bundle_root(
-    region_name: &str,
-    region: &RegionConfig,
-) -> Result<PathBuf, AssetExecutionError> {
-    let output_dir = region
-        .export
-        .raw_bundles
-        .as_ref()
-        .and_then(|raw_bundles| raw_bundles.output_dir.as_deref());
-    match (output_dir, &region.paths.asset_save_dir) {
-        (Some(output_dir), _) => Ok(PathBuf::from(output_dir)),
-        (None, Some(asset_save_dir)) => Ok(Path::new(asset_save_dir).join("AssetBundles")),
-        (None, None) => Err(AssetExecutionError::MissingAssetSaveDir {
-            region: region_name.to_string(),
-        }),
-    }
 }
 
 /// A region this one may link bundles from, as it was when planning started.

@@ -127,6 +127,13 @@ costume_master:
   cache_dir: "./Data/costume-master"
   table_urls: {} # optional, by region, e.g. jp: "https://tables.example/{commit}/{name}"
 
+# Brotli copies of the bundles in a costume catalogue (see README "Files for a costume viewer"). Needs
+# an enabled region with `export.raw_bundles.catalog_dir` and `costume_catalog`.
+packed_bundles:
+  enabled: false
+  interval_secs: 300
+  concurrency: 2 # bundles at a time; each takes a CPU core and up to 200 MB of memory
+
 regions:
   jp:
     enabled: false

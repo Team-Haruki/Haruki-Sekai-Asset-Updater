@@ -358,6 +358,9 @@ add what a costume viewer reads instead:
   the character's rows of the costume tables and `costume3dSources`: how each
   costume was first given out (card, shop, gacha, pass, pack, event or from the
   start), the year, and which regions have it if `jp` does not.
+- `packed_bundles` keeps a brotli copy of every bundle in a costume catalogue,
+  `packed/<bundle>-<crc>-<file size>.bundle.br`, with the values from the catalogue.
+  `packedBundles` in `current.json` names the directory.
 - `master/compact/<id>.json` has the same rows for a client that downloads them
   over the internet, in a tenth of the size. `compactMaster` in `current.json` names
   the directory. A file changes only when the character's rows do: it does not
@@ -392,6 +395,25 @@ seconds and up to 2 GB of memory.
 It also keeps `dataVersion`, `appHash` and, outside Nuverse regions, `appVersion` in
 `current.json` up to date. `/healthz` reports it as `costume_master`, with the
 number of consecutive failed polls.
+
+`packed_bundles` is independent of the asset jobs, too. A bundle's own compression is
+removed before it is packed, which makes the copy smaller; what a browser gets is a
+UnityFS bundle with the same content and stored blocks. This has these consequences:
+
+- The web server has to send the `.br` files with `Content-Encoding: br` and
+  `Content-Type: application/octet-stream`, and must not compress them again.
+- A client that finds no copy (404) has to load the bundle itself. New bundles are
+  published at once and their copies follow, and `packedBundles` stays in `current.json`
+  in the meantime.
+- The name follows the catalogue row, not the file. When the CDN rebuilds a bundle
+  under an unchanged row, or the region a bundle is shared from replaces it, the copy
+  is made again under the same name. Let caches keep it for a day at most, and a 404
+  only briefly.
+- Regions that share a bundle as hard links share the copy as well. Copies of bundles
+  that left the catalogue are deleted.
+- The first run takes hours of CPU time. `concurrency` limits how many cores it uses.
+  Interrupting it loses only the bundles in progress. `/healthz` reports the
+  bundles left as `packed_bundles.pending`.
 
 The catalogues and the character files have a gzip copy next to them (`.gz`) for web
 servers that serve precompressed files.

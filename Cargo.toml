@@ -1,6 +1,6 @@
 [package]
 name = "haruki-sekai-asset-updater"
-version = "7.10.0"
+version = "7.11.0"
 edition = "2021"
 description = "Rust service for Haruki Sekai Asset Updater"
 license = "MIT"
@@ -16,6 +16,7 @@ resolver = "2"
 [dependencies]
 aes = "0.9"
 axum = { version = "0.8", features = ["macros", "json"] }
+brotli = { version = "9", default-features = false, features = ["std"] }
 cbc = { version = "0.2", features = ["alloc"] }
 chrono = { version = "0.4", features = ["clock", "serde"] }
 flate2 = "1.1"
