@@ -269,7 +269,7 @@ not unpacked, to `<output_dir>/<bundle path>.bundle` (default `output_dir`:
 - The CDN can rebuild a bundle under an unchanged row. The first job of a new
   asset version therefore compares every bundle's `ETag` (one HEAD request each)
   and fetches the ones that differ. A `prefetch_raw_bundles` job does so every
-  time.
+  time. A bundle shared from another region is checked by that region's jobs.
 - Files are replaced in one step, and bundles that leave the catalogue are kept.
 
 Several regions can share one copy of what they have in common. A region with
@@ -285,8 +285,14 @@ next job.
 
 With `catalog_dir` set, a job that leaves every selected bundle on disk publishes
 the decrypted catalogue as `catalogs/<asset version>.msgpack` and names it in
-`current.json`. The catalogue before it is kept, older ones are deleted. A job
-with failures leaves both as they were.
+`current.json`. The catalogue before it is kept, older ones are deleted. While a
+selected bundle is missing or could not be updated, both stay as they were; a
+failure in the ordinary export does not hold them back. The directory holds one
+version of each bundle, not a snapshot per catalogue, so during a job some files
+are already newer than the published catalogue.
+
+Do not run a release before 7.7.0 on a shared directory with `raw_bundles` still
+set: it writes into the existing file and so changes it for every region.
 
 ## Runtime app versions
 

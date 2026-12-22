@@ -21,7 +21,7 @@ use crate::core::download_records::{load_record, save_record};
 use crate::core::errors::AssetExecutionError;
 use crate::core::models::AssetUpdateMode;
 use crate::core::regions::{compile_patterns, matches_any};
-use sekai_asset_pipeline::{AssetBundleDetail, AssetBundleInfo};
+use sekai_asset_pipeline::{AssetBundleDetail, AssetBundleInfo, ResolvedRelease};
 
 /// The ledger of a full export is several megabytes, so a run saves it by the
 /// clock rather than every few bundles.
@@ -36,8 +36,8 @@ struct RawBundleEntry {
     content: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     etag: Option<String>,
-    /// The asset version whose CDN path is known to serve this file.
-    asset_version: String,
+    /// The release whose CDN path is known to serve this file.
+    release: String,
     file: FileStamp,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     shared_from: Option<String>,
@@ -247,7 +247,7 @@ impl AssetExecutionContext {
     }
 
     /// Links what another region already has, checks the rest against the CDN
-    /// when the asset version is new, then marks the tasks whose raw bundle is
+    /// when the release is new, then marks the tasks whose raw bundle is
     /// due and appends one for every other due bundle, so a bundle both exports
     /// want is downloaded once.
     pub(super) async fn add_raw_bundle_tasks(
@@ -310,7 +310,7 @@ impl AssetExecutionContext {
         else {
             return Ok(PendingBundles::default());
         };
-        let asset_version = self.asset_version()?;
+        let release = self.release_name()?;
         let shared = self.load_shared_regions(app_config, raw_bundles)?;
         let share_by_name = compile_patterns(&raw_bundles.share_by_name);
         let verify_all = self.request.mode == AssetUpdateMode::PrefetchRawBundles;
@@ -332,7 +332,7 @@ impl AssetExecutionContext {
             if let Some((region, theirs)) = source {
                 let wanted = RawBundleEntry {
                     revision: revision.clone(),
-                    asset_version: asset_version.to_string(),
+                    release: release.clone(),
                     shared_from: Some(region.name.clone()),
                     ..theirs.clone()
                 };
@@ -364,7 +364,7 @@ impl AssetExecutionContext {
                         && entry.content == content
                         && entry.file.matches(&output) =>
                 {
-                    if entry.asset_version != asset_version || verify_all {
+                    if entry.release != release || verify_all {
                         pending.unverified.push(name.to_string());
                     }
                 }
@@ -457,7 +457,7 @@ impl AssetExecutionContext {
         else {
             return Ok(Vec::new());
         };
-        let asset_version = self.asset_version()?;
+        let release = self.release_name()?;
         let total = names.len();
         let mut rebuilt = Vec::new();
         let mut checks = futures_util::stream::iter(names)
@@ -476,8 +476,8 @@ impl AssetExecutionContext {
             match served {
                 // Without an ETag on the CDN's side the catalogue row is all there is.
                 Ok(served) if served.is_none() || served == entry.etag => {
-                    if entry.asset_version != asset_version {
-                        entry.asset_version = asset_version.to_string();
+                    if entry.release != release {
+                        entry.release = release.clone();
                         ledger.record(&name, entry);
                     }
                 }
@@ -529,7 +529,7 @@ impl AssetExecutionContext {
                 revision: task.revision.clone(),
                 content: content.clone(),
                 etag: fetch.etag.clone(),
-                asset_version: self.asset_version()?.to_string(),
+                release: self.release_name()?,
                 file,
                 shared_from: None,
             },
@@ -538,15 +538,24 @@ impl AssetExecutionContext {
         Ok(())
     }
 
-    fn asset_version(&self) -> Result<&str, AssetExecutionError> {
-        self.resolved_release
-            .as_ref()
-            .map(|release| release.asset_version.as_str())
-            .ok_or_else(|| {
-                AssetExecutionError::BlockingTask(
-                    "asset release must be resolved before exporting raw bundles".to_string(),
-                )
-            })
+    fn resolved_release(&self) -> Result<&ResolvedRelease, AssetExecutionError> {
+        self.resolved_release.as_ref().ok_or_else(|| {
+            AssetExecutionError::BlockingTask(
+                "asset release must be resolved before exporting raw bundles".to_string(),
+            )
+        })
+    }
+
+    /// Names the release across app versions: a Nuverse revision restarts with
+    /// each of them, so it takes both.
+    fn release_name(&self) -> Result<String, AssetExecutionError> {
+        let asset_version = &self.resolved_release()?.asset_version;
+        Ok(match &self.region.provider {
+            RegionProviderConfig::Nuverse { app_version, .. } => {
+                format!("{app_version}-r{asset_version}")
+            }
+            RegionProviderConfig::ColorfulPalette { .. } => asset_version.clone(),
+        })
     }
 
     /// Whether the run has to keep the catalogue's bytes for publishing.
@@ -579,14 +588,11 @@ impl AssetExecutionContext {
         let root = Path::new(root);
         let current_path = root.join("current.json");
         let previous: PublishedCatalog = load_record(&current_path)?;
-        let provider_version = self.asset_version()?;
-        // A Nuverse revision restarts with the app version, so it needs both.
-        let (asset_version, app_version) = match &self.region.provider {
-            RegionProviderConfig::Nuverse { app_version, .. } => (
-                format!("{app_version}-r{provider_version}"),
-                Some(app_version.clone()),
-            ),
-            RegionProviderConfig::ColorfulPalette { .. } => (provider_version.to_string(), None),
+        let release = self.resolved_release()?;
+        let asset_version = self.release_name()?;
+        let app_version = match &self.region.provider {
+            RegionProviderConfig::Nuverse { app_version, .. } => Some(app_version.clone()),
+            RegionProviderConfig::ColorfulPalette { .. } => None,
         };
         // The version comes from a request or a CDN response and names a file here.
         let is_file_name = asset_version.starts_with(|c: char| c.is_ascii_alphanumeric())
@@ -614,12 +620,8 @@ impl AssetExecutionContext {
         save_record(
             &current_path,
             &PublishedCatalog {
-                asset_hash: self
-                    .resolved_release
-                    .as_ref()
-                    .map(|release| release.asset_hash.clone())
-                    .filter(|hash| !hash.is_empty()),
-                provider_version: app_version.is_some().then(|| provider_version.to_string()),
+                asset_hash: Some(release.asset_hash.clone()).filter(|hash| !hash.is_empty()),
+                provider_version: app_version.is_some().then(|| release.asset_version.clone()),
                 asset_version,
                 app_version,
                 catalog: catalog.clone(),
@@ -990,7 +992,11 @@ mod tests {
 
     #[tokio::test]
     async fn a_region_downloads_only_what_the_other_one_does_not_have() {
-        let setup = Setup::new().await;
+        let mut setup = Setup::new().await;
+        // `output_dir` is enough for a region that exports nothing else.
+        for region in setup.config.regions.values_mut() {
+            region.paths.asset_save_dir = None;
+        }
         setup.serve(
             "jp",
             &[
@@ -1126,7 +1132,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_catalogue_is_published_only_when_every_bundle_is_there() {
-        let setup = Setup::new().await;
+        let mut setup = Setup::new().await;
         let good = [("a", bundle(1, "one"))];
         setup.serve("jp", &good);
         setup.update("jp", "1").await;
@@ -1164,6 +1170,18 @@ mod tests {
         let published = setup.published("tw");
         assert_eq!(published.asset_version, "6.4.0-r28");
         assert_eq!(published.provider_version.as_deref(), Some("28"));
+
+        // A new app version can restart at the same revision; it is a new release.
+        let tw = setup.config.regions.get_mut("tw").unwrap();
+        tw.export.raw_bundles.as_mut().unwrap().share_with.clear();
+        setup.update("tw", "").await;
+        let tw = setup.config.regions.get_mut("tw").unwrap();
+        let RegionProviderConfig::Nuverse { app_version, .. } = &mut tw.provider else {
+            unreachable!()
+        };
+        *app_version = "6.5.0".to_string();
+        assert_eq!(setup.update("tw", "").await.1, ["HEAD tw a"]);
+        assert_eq!(setup.published("tw").asset_version, "6.5.0-r28");
     }
 
     #[tokio::test]

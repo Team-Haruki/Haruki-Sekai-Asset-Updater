@@ -235,11 +235,12 @@ impl AssetExecutionContext {
         progress: &Option<UnboundedSender<ExecutionProgressUpdate>>,
         export_path_registry: &NativeSemanticExportPathRegistry,
     ) -> Result<Option<NativeBundlePostProcessJob>, AssetExecutionError> {
-        let asset_save_dir = self.region.paths.asset_save_dir.clone().ok_or_else(|| {
-            AssetExecutionError::MissingAssetSaveDir {
+        let asset_save_dir = self.region.paths.asset_save_dir.as_deref();
+        if task.export_payloads && asset_save_dir.is_none() {
+            return Err(AssetExecutionError::MissingAssetSaveDir {
                 region: self.region_name.clone(),
-            }
-        })?;
+            });
+        }
         let download_started = Instant::now();
         let fetch = self.fetch_deobfuscated_bundle(app_config, task).await?;
         Self::send_progress(
@@ -252,14 +253,14 @@ impl AssetExecutionContext {
         );
 
         self.export_raw_bundle(task, &fetch).await?;
-        if !task.export_payloads {
+        let Some(asset_save_dir) = asset_save_dir.filter(|_| task.export_payloads) else {
             return Ok(None);
-        }
+        };
 
         self.export_bundle_payloads(
             app_config,
             task,
-            &asset_save_dir,
+            asset_save_dir,
             &fetch.path,
             export_path_registry,
         )
@@ -643,7 +644,10 @@ mod tests {
     #[tokio::test]
     async fn bundle_operations_reject_missing_save_directory_before_network_io() {
         let (config, context) = local_context(None, false);
-        let task = task("start/a");
+        let task = DownloadTask {
+            export_payloads: true,
+            ..task("start/a")
+        };
         assert!(matches!(
             context
                 .download_and_export_bundle_payloads(
