@@ -266,10 +266,10 @@ regions:
 every file that tw exports is compared with the same file of jp, then en, and becomes
 a hard link to the first one with the same bytes. A localized file differs and stays a
 file of its own. It is also found when the other region delivers it in another of the
-directories `startapp`, `ondemand`, `additionalvoice` and `tutorial`. Each region's
-directory stays complete, so readers need not know what is shared. The regions must be
-on one filesystem, and a copy of the directories needs hard links preserved
-(`rsync -H`) to stay small.
+directories `startapp`, `ondemand`, `additionalvoice`, `mysekaivoice` and `tutorial`.
+Each region's directory stays complete, so readers need not know what is shared. The
+regions must be on one filesystem, and a copy of the directories needs hard links
+preserved (`rsync -H`) to stay small.
 
 A job with `mode: "share_files"` does the same for everything the region exported
 before, and downloads nothing. It reads every file that has a counterpart, so expect

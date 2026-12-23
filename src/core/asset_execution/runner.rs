@@ -845,7 +845,14 @@ impl AssetExecutionContext {
                 &job.payload_export.native_written_files,
                 &post_process_summary.generated_files,
             );
-            tokio::task::spawn_blocking(move || shared.share_all(&files))
+            // The job keeps the region until every sender is gone. Without one here,
+            // a job that timed out would leave this running beside the next export.
+            let running = progress.clone();
+            let share = move || {
+                shared.share_all(&files);
+                drop(running);
+            };
+            tokio::task::spawn_blocking(share)
                 .await
                 .map_err(|source| AssetExecutionError::BlockingTask(source.to_string()))?;
             phase_ms.insert(

@@ -51,16 +51,17 @@ pub(crate) struct Copy {
     file: Option<FileId>,
 }
 
-type FileId = (u64, u64);
+pub(crate) type FileId = (u64, u64);
 
+/// What tells the names of one file from those of another.
 #[cfg(unix)]
-fn file_id(metadata: &std::fs::Metadata) -> Option<FileId> {
+pub(crate) fn file_id(metadata: &std::fs::Metadata) -> Option<FileId> {
     use std::os::unix::fs::MetadataExt;
     Some((metadata.dev(), metadata.ino()))
 }
 
 #[cfg(not(unix))]
-fn file_id(_: &std::fs::Metadata) -> Option<FileId> {
+pub(crate) fn file_id(_: &std::fs::Metadata) -> Option<FileId> {
     None
 }
 

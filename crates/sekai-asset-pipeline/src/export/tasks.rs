@@ -331,6 +331,7 @@ pub(super) fn merge_usm_inputs(
             path: merged_file.clone(),
             source,
         })?;
+    let mut merged_sources = Vec::new();
 
     for input in usm_inputs {
         match input {
@@ -350,7 +351,7 @@ pub(super) fn merge_usm_inputs(
                         source,
                     }
                 })?;
-                remove_export_file_if_exists(&source_path)?;
+                merged_sources.push(source_path);
             }
             UsmProcessingInput::Bytes {
                 data, source_files, ..
@@ -361,9 +362,7 @@ pub(super) fn merge_usm_inputs(
                         source,
                     }
                 })?;
-                for source_file in source_files {
-                    remove_export_file_if_exists(&source_file)?;
-                }
+                merged_sources.extend(source_files);
             }
         }
     }
@@ -372,6 +371,12 @@ pub(super) fn merge_usm_inputs(
         path: merged_file.clone(),
         source,
     })?;
+    // Only now is there another copy of what they hold.
+    for source_file in merged_sources {
+        if source_file != merged_file {
+            remove_export_file_if_exists(&source_file)?;
+        }
+    }
 
     Ok(merged_file)
 }
@@ -577,6 +582,13 @@ mod tests {
             vec![UsmProcessingInput::Path(temp.path().join("absent.usm"))]
         )
         .is_err());
+
+        let blocked = temp.path().join("blocked");
+        std::fs::create_dir_all(blocked.join("blocked.usm")).unwrap();
+        let input = blocked.join("one.usm");
+        std::fs::write(&input, b"one").unwrap();
+        assert!(merge_usm_inputs(&blocked, vec![UsmProcessingInput::Path(input.clone())]).is_err());
+        assert_eq!(std::fs::read(&input).unwrap(), b"one");
     }
 
     #[test]

@@ -4,7 +4,7 @@
 //! text, songs, voices, videos. Such a file becomes a hard link to the other
 //! region's. A localized one differs, and stays a file of its own.
 
-use std::os::unix::fs::MetadataExt;
+use std::fs::Metadata;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex, PoisonError};
@@ -16,6 +16,7 @@ use tokio::sync::mpsc::UnboundedSender;
 use crate::core::config::{AppConfig, RegionConfig};
 use crate::core::errors::AssetExecutionError;
 use crate::core::models::{ExecutionSummary, JobPhase};
+use crate::core::packed_bundles::file_id;
 use crate::core::published_files::raw_bundle_root;
 
 use super::model::AssetExecutionContext;
@@ -23,7 +24,13 @@ use super::progress::ExecutionProgressUpdate;
 
 /// Directories a file is in for the region's way of delivering it, not for
 /// what it is: one region has a song in `startapp/`, another in `ondemand/`.
-const DELIVERY_DIRS: [&str; 4] = ["startapp", "ondemand", "additionalvoice", "tutorial"];
+const DELIVERY_DIRS: [&str; 5] = [
+    "startapp",
+    "ondemand",
+    "additionalvoice",
+    "mysekaivoice",
+    "tutorial",
+];
 
 /// Comparing is reading, and the files are being served meanwhile.
 const SHARE_WORKERS: usize = 8;
@@ -32,8 +39,8 @@ const SHARE_WORKERS: usize = 8;
 #[derive(Debug, Clone)]
 pub(super) struct SharedFiles {
     root: PathBuf,
-    /// Directories below `root` that are not exports. The raw bundles are one
-    /// by default, and are shared by their own rules.
+    /// What is below `root` but not an export: the download record, and the raw
+    /// bundles, which are shared by their own rules.
     excluded: Vec<PathBuf>,
     sources: Vec<PathBuf>,
 }
@@ -88,7 +95,8 @@ impl SharedFiles {
             .collect();
         let catalog_dir = region.export.raw_bundles.as_ref();
         let catalog_dir = catalog_dir.and_then(|raw| raw.catalog_dir.clone());
-        let excluded = catalog_dir.map(PathBuf::from).into_iter();
+        let record = region.paths.downloaded_asset_record_file.clone();
+        let excluded = catalog_dir.into_iter().chain(record).map(PathBuf::from);
         (!sources.is_empty()).then_some(Self {
             root: dir(region)?,
             excluded: excluded
@@ -121,11 +129,10 @@ impl SharedFiles {
             let Ok(theirs) = std::fs::symlink_metadata(&candidate) else {
                 continue;
             };
-            let linkable = theirs.is_file() && theirs.dev() == ours.dev();
-            if !linkable || theirs.len() != ours.len() {
+            if !theirs.is_file() || theirs.len() != ours.len() {
                 continue;
             }
-            if theirs.ino() == ours.ino() {
+            if are_one_file(&theirs, &ours) {
                 return Ok(Shared::Already);
             }
             // Linked before it is compared: the other region may replace its
@@ -133,7 +140,14 @@ impl SharedFiles {
             let link = PendingFile::new(file);
             match std::fs::hard_link(&candidate, link.path()) {
                 Ok(()) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::NotFound | std::io::ErrorKind::CrossesDevices
+                    ) =>
+                {
+                    continue
+                }
                 Err(error) => return Err(error),
             }
             if files_are_identical(link.path(), file)? {
@@ -155,7 +169,8 @@ impl SharedFiles {
             return Vec::new();
         };
         let rest = parts.as_path();
-        if rest.as_os_str().is_empty() || is_hidden(relative) {
+        let is_excluded = self.excluded.iter().any(|path| file.starts_with(path));
+        if rest.as_os_str().is_empty() || is_hidden(relative) || is_excluded {
             return Vec::new();
         }
         let mut places = vec![relative.to_path_buf()];
@@ -242,6 +257,12 @@ impl SharedFiles {
     }
 }
 
+/// Unknown on some systems. The file is then linked once more, which changes
+/// nothing.
+fn are_one_file(left: &Metadata, right: &Metadata) -> bool {
+    file_id(left).is_some_and(|id| file_id(right) == Some(id))
+}
+
 fn is_hidden(path: &Path) -> bool {
     let name = path.file_name().map(|name| name.as_encoded_bytes());
     name.is_some_and(|name| name.starts_with(b"."))
@@ -321,6 +342,8 @@ fn describe(summary: &ShareSummary) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use std::os::unix::fs::MetadataExt;
 
     use tempfile::{tempdir, TempDir};
     use tokio::sync::mpsc::unbounded_channel;
@@ -453,12 +476,14 @@ mod tests {
         setup.write("jp/ondemand/music/1.mp3", "one");
         setup.write("jp/music/2.mp3", "two!");
         setup.write("jp/startapp/music/3.mp3", "three");
+        setup.write("jp/ondemand/voice/4.mp3", "four");
         let files = [
+            setup.write("tw/mysekaivoice/voice/4.mp3", "four"),
             setup.write("tw/startapp/music/1.mp3", "one"),
             setup.write("tw/startapp/music/2.mp3", "two!"),
             setup.write("tw/music/3.mp3", "three"),
         ];
-        assert_eq!(setup.shared().share_all(&files).linked, 3);
+        assert_eq!(setup.shared().share_all(&files).linked, 4);
         assert!(setup.is_link("tw/startapp/music/1.mp3", "jp/ondemand/music/1.mp3"));
         assert!(setup.is_link("tw/startapp/music/2.mp3", "jp/music/2.mp3"));
         assert!(setup.is_link("tw/music/3.mp3", "jp/startapp/music/3.mp3"));
@@ -468,6 +493,7 @@ mod tests {
     async fn a_job_shares_everything_but_the_files_of_the_updater() {
         let mut setup = Setup::new();
         for region in ["jp", "tw"] {
+            setup.write(&format!("{region}/meta/record.json"), "{}");
             setup.write(&format!("{region}/startapp/deep/er/a.png"), "a");
             setup.write(&format!("{region}/ondemand/b.mp3"), "b");
             setup.write(&format!("{region}/record.json"), "{}");
@@ -483,6 +509,9 @@ mod tests {
         };
         let tw = setup.config.regions.get_mut("tw").unwrap();
         tw.export.raw_bundles = Some(raw_bundles);
+        let record = setup.path("tw/meta/record.json");
+        let tw = setup.config.regions.get_mut("tw").unwrap();
+        tw.paths.downloaded_asset_record_file = Some(record.to_string_lossy().into_owned());
 
         let (result, messages) = setup.run("tw", false).await;
         assert_eq!(result.unwrap().queued_downloads, 0);
@@ -494,6 +523,7 @@ mod tests {
         assert!(setup.is_link("tw/startapp/deep/er/a.png", "jp/startapp/deep/er/a.png"));
         for own in [
             "record.json",
+            "meta/record.json",
             ".manifest.jsonl",
             "startapp/.tmp-1-1.png",
             ".cache/c",
