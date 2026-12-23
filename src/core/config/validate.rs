@@ -5,7 +5,7 @@
 //! compile -- fails at this layer rather than at first use.
 
 use std::collections::BTreeMap;
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 
 use crate::core::costume_master::REFERENCE_REGION;
 use crate::core::errors::ConfigError;
@@ -384,15 +384,30 @@ fn validate_web_images(regions: &BTreeMap<String, RegionConfig>) -> Result<(), C
     Ok(())
 }
 
-/// Whether one directory is the other or in it, as far as the paths tell.
+/// Whether one directory is the other or in it, however the two are written.
 fn directories_overlap(left: &str, right: &str) -> bool {
-    let parts = |path: &str| {
-        let parts = Path::new(path).components();
-        let parts = parts.filter(|part| *part != Component::CurDir);
-        parts.map(|part| part.as_os_str().to_owned()).collect()
-    };
-    let (left, right): (Vec<_>, Vec<_>) = (parts(left), parts(right));
+    let (left, right) = (resolved(left), resolved(right));
     left.starts_with(&right) || right.starts_with(&left)
+}
+
+/// The absolute path without `..` and symbolic links. The end of it need not
+/// exist yet.
+fn resolved(path: &str) -> PathBuf {
+    let absolute = std::path::absolute(path).unwrap_or_else(|_| PathBuf::from(path));
+    let mut resolved = PathBuf::new();
+    for part in absolute.components() {
+        match part {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                resolved.pop();
+            }
+            part => {
+                resolved.push(part);
+                resolved = resolved.canonicalize().unwrap_or(resolved);
+            }
+        }
+    }
+    resolved
 }
 
 /// Every region a raw export links from must export raw bundles of the same
@@ -913,6 +928,37 @@ regions:
             error.contains("a region with a paths.asset_save_dir"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn a_directory_is_the_same_however_it_is_written() {
+        let here = std::env::current_dir().unwrap();
+        let absolute = here.join("Data/jp-assets");
+        let absolute = absolute.to_str().unwrap();
+        for same in [
+            absolute,
+            "./Data/jp-assets/",
+            "Data/web/../jp-assets/web",
+            "Data",
+        ] {
+            assert!(directories_overlap("Data/jp-assets", same), "{same}");
+            assert!(directories_overlap(same, "Data/jp-assets"), "{same}");
+        }
+        assert!(!directories_overlap("Data/web/jp-assets", absolute));
+        assert!(!directories_overlap("Data/jp-assets-web", absolute));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_directory_is_the_same_through_a_symbolic_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = |path: &str| dir.path().join(path).to_str().unwrap().to_string();
+        std::fs::create_dir_all(at("disk/exports")).unwrap();
+        std::os::unix::fs::symlink(at("disk/exports"), at("link")).unwrap();
+        assert!(directories_overlap(&at("link/jp"), &at("disk/exports/jp")));
+        // `..` leaves the directory the link leads to, not the one it is in.
+        assert!(directories_overlap(&at("link/../web"), &at("disk/web")));
+        assert!(!directories_overlap(&at("link/../web"), &at("web")));
     }
 
     #[test]

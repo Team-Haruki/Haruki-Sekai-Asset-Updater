@@ -188,7 +188,7 @@ regions:
         #     webp_quality: 85 # lossy; or webp_lossless: true
         # web: # lossy WebP copies in a directory of their own; see "Copies for web pages" in the README
         #   dir: ./Data/webp/jp-assets # outside every asset_save_dir
-        #   include: ["^startapp/music/jacket/"] # matched like a rule's pattern
+        #   include: ["^(startapp/)?music/jacket/"] # matched like a rule's pattern
         #   quality: 85 # default: backends.image.webp_quality
         #   upload_providers: [] # storage providers that get the copies; none by default
       video:

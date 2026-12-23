@@ -510,8 +510,8 @@ regions:
         web:
           dir: ./Data/webp/jp-assets
           include:
-            - "^startapp/music/jacket/"
-            - "^(startapp|ondemand)/character/member/.*/card_(normal|after_training)$"
+            - "^(startapp/)?music/jacket/"
+            - "^((startapp|ondemand)/)?character/member/.*/card_(normal|after_training)$"
           quality: 85
           # upload_providers: ["garage-webp"]
 ```
