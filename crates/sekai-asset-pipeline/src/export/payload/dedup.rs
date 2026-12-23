@@ -1,12 +1,11 @@
 //! Claiming a semantic output path, and telling a duplicate from a collision.
 
 use std::hash::{BuildHasher, Hasher};
-use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use tracing::debug;
 
-use crate::ExportPipelineError;
+use crate::{files_are_identical, ExportPipelineError};
 
 use super::super::types::{
     NativeObjectPayload, NativePayloadSignature, NativeSemanticExportClaim,
@@ -244,56 +243,31 @@ pub(super) fn files_are_byte_identical(
     left: &Path,
     right: &Path,
 ) -> Result<bool, ExportPipelineError> {
-    let left_file = std::fs::File::open(left).map_err(|source| ExportPipelineError::Io {
-        path: left.to_path_buf(),
-        source,
-    })?;
-    let right_file = std::fs::File::open(right).map_err(|source| ExportPipelineError::Io {
-        path: right.to_path_buf(),
-        source,
-    })?;
-    let left_len = left_file
-        .metadata()
-        .map_err(|source| ExportPipelineError::Io {
-            path: left.to_path_buf(),
+    files_are_identical(left, right).map_err(|source| {
+        let unreadable = [left, right]
+            .into_iter()
+            .find(|path| std::fs::File::open(path).is_err());
+        ExportPipelineError::Io {
+            path: unreadable.unwrap_or(right).to_path_buf(),
             source,
-        })?
-        .len();
-    let right_len = right_file
-        .metadata()
-        .map_err(|source| ExportPipelineError::Io {
-            path: right.to_path_buf(),
-            source,
-        })?
-        .len();
-    if left_len != right_len {
-        return Ok(false);
-    }
-
-    let mut left_reader = std::io::BufReader::new(left_file);
-    let mut right_reader = std::io::BufReader::new(right_file);
-    let mut left_buffer = [0u8; 64 * 1024];
-    let mut right_buffer = [0u8; 64 * 1024];
-    loop {
-        let left_read =
-            left_reader
-                .read(&mut left_buffer)
-                .map_err(|source| ExportPipelineError::Io {
-                    path: left.to_path_buf(),
-                    source,
-                })?;
-        let right_read =
-            right_reader
-                .read(&mut right_buffer)
-                .map_err(|source| ExportPipelineError::Io {
-                    path: right.to_path_buf(),
-                    source,
-                })?;
-        if left_read != right_read || left_buffer[..left_read] != right_buffer[..right_read] {
-            return Ok(false);
         }
-        if left_read == 0 {
-            return Ok(true);
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_failed_comparison_names_the_file_that_cannot_be_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let (there, missing) = (dir.path().join("there"), dir.path().join("missing"));
+        std::fs::write(&there, b"content").unwrap();
+        for (left, right) in [(&there, &missing), (&missing, &there)] {
+            match files_are_byte_identical(left, right) {
+                Err(ExportPipelineError::Io { path, .. }) => assert_eq!(path, missing),
+                other => panic!("expected an I/O error, got {other:?}"),
+            }
         }
     }
 }

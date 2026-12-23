@@ -10,7 +10,7 @@ use crate::media::{
     convert_hca_bytes_to_flac_with_backend, convert_hca_bytes_to_mp3_with_backend,
     convert_wav_bytes_to_flac_with_backend, convert_wav_bytes_to_mp3_with_backend,
 };
-use crate::{AudioFormat as AudioOutputFormat, ExportPipelineError};
+use crate::{write_output_file, AudioFormat as AudioOutputFormat, ExportPipelineError};
 
 use super::super::limits::acquire_cpu_budget_permit_blocking;
 use super::super::tasks::panic_message;
@@ -255,7 +255,7 @@ pub(super) fn write_non_hca_track(
     let output_path = options
         .output_dir
         .join(format!("{}.{}", track.name, track.extension));
-    std::fs::write(&output_path, track.data).map_err(|source| ExportPipelineError::Io {
+    write_output_file(&output_path, &track.data).map_err(|source| ExportPipelineError::Io {
         path: output_path.clone(),
         source,
     })?;
@@ -319,7 +319,7 @@ pub(super) fn prepare_hca_wav_bytes(
     );
     if formats.keep_wav {
         let phase_started = Instant::now();
-        std::fs::write(wav_file, &wav_bytes).map_err(|source| ExportPipelineError::Io {
+        write_output_file(wav_file, &wav_bytes).map_err(|source| ExportPipelineError::Io {
             path: wav_file.to_path_buf(),
             source,
         })?;

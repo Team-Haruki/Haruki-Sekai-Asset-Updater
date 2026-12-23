@@ -12,6 +12,7 @@ mod progress;
 mod provider;
 mod raw_bundles;
 mod runner;
+mod shared_files;
 #[cfg(test)]
 mod test_support;
 

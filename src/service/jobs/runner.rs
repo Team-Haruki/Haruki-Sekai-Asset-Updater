@@ -203,6 +203,11 @@ pub(super) async fn run_asset_update(
                 .prefetch_asset_bundles(&config, Some(progress_tx), cancel_flag)
                 .await
         }
+        AssetUpdateMode::ShareFiles => {
+            executor
+                .share_exported_files(&config, Some(progress_tx), cancel_flag)
+                .await
+        }
     }
 }
 
@@ -525,7 +530,11 @@ mod tests {
         assert_eq!(context.jobs.read().await[&id].status, JobStatus::Completed);
 
         let flag = Some(Arc::new(AtomicBool::new(true)));
-        for mode in [AssetUpdateMode::Update, AssetUpdateMode::PrefetchRawBundles] {
+        for mode in [
+            AssetUpdateMode::Update,
+            AssetUpdateMode::PrefetchRawBundles,
+            AssetUpdateMode::ShareFiles,
+        ] {
             let prepared = prepare_asset_run(&context.config, &request).unwrap();
             let executor =
                 AssetExecutionContext::new(&context.config, &prepared, &request).unwrap();

@@ -9,7 +9,7 @@ use crate::media::{
     convert_usm_to_mp4_with_backend, FrameRate,
 };
 use crate::{
-    codec, remove_file_if_exists, ExportPipelineError, MediaBackend,
+    codec, remove_file_if_exists, write_output_file, ExportPipelineError, MediaBackend,
     PipelineRegionOptions as RegionConfig, RetryOptions as RetryConfig,
 };
 
@@ -508,7 +508,7 @@ pub(in crate::export) fn write_usm_streams(
     let mut generated = Vec::with_capacity(streams.len());
     for stream in streams {
         let path = export_path.join(format!("{}.{}", stream.name, stream.extension));
-        std::fs::write(&path, &stream.data).map_err(|source| ExportPipelineError::Io {
+        write_output_file(&path, &stream.data).map_err(|source| ExportPipelineError::Io {
             path: path.clone(),
             source,
         })?;

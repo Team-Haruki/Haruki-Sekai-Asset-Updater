@@ -59,7 +59,9 @@ Notes:
   without unity-rs export. When `execution.asset_bundle_cache_dir` is set, this
   mode fills the reusable deobfuscated cache for every StartApp/OnDemand bundle
   matched by the region filters. Either way it also runs the region's
-  `export.raw_bundles`, as `update` does.
+  `export.raw_bundles`, as `update` does. `share_files` downloads nothing: it
+  hard-links what the region has exported to the same files of the regions in its
+  `export.share_with`.
 - Normal `update` jobs also read and populate the configured bundle cache, so a
   subsequent full unity-rs validation does not redownload unchanged bundles.
 

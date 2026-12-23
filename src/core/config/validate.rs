@@ -194,6 +194,7 @@ pub(super) fn validate_regions(config: &AppConfig) -> Result<(), ConfigError> {
             validate_region_filter_regexes(region_name, region)?;
         }
     }
+    validate_file_sharing(&config.regions)?;
     validate_raw_bundle_sharing(&config.regions)
 }
 
@@ -309,6 +310,26 @@ pub(super) fn validate_region_filter_regexes(
             &format!("regions.{region_name}.export.raw_bundles.superseded"),
             &superseded,
         )?;
+    }
+    Ok(())
+}
+
+/// A region shares exported files with other regions that export some.
+fn validate_file_sharing(regions: &BTreeMap<String, RegionConfig>) -> Result<(), ConfigError> {
+    let exports = |name: &String| {
+        let region = regions.get(name);
+        region.is_some_and(|region| region.paths.asset_save_dir.is_some())
+    };
+    for (name, region) in regions {
+        let mut sources = region.export.share_with.iter();
+        let unusable = sources.find(|source| *source == name || !exports(source));
+        if let Some(source) = unusable {
+            return Err(ConfigError::InvalidValue {
+                field: format!("regions.{name}.export.share_with"),
+                value: source.clone(),
+                expected: "another region with a paths.asset_save_dir".to_string(),
+            });
+        }
     }
     Ok(())
 }
@@ -754,6 +775,26 @@ regions:
             .read_kinds
             .insert("AnimationClip".to_string(), "motion3".to_string());
         config.validate().unwrap();
+    }
+
+    #[test]
+    fn exported_files_are_shared_with_another_region_that_has_some() {
+        let config = |share_with: &str| {
+            let mut config = AppConfig::default();
+            for (name, dir) in [("jp", Some("jp-assets")), ("en", Some("en")), ("tw", None)] {
+                let mut region = RegionConfig::default();
+                region.paths.asset_save_dir = dir.map(String::from);
+                config.regions.insert(name.to_string(), region);
+            }
+            let en = config.regions.get_mut("en").unwrap();
+            en.export.share_with = vec![share_with.to_string()];
+            config
+        };
+        config("jp").validate().unwrap();
+        for unusable in ["en", "tw", "cn"] {
+            let error = config(unusable).validate().unwrap_err().to_string();
+            assert!(error.contains("regions.en.export.share_with"), "{error}");
+        }
     }
 
     #[test]
