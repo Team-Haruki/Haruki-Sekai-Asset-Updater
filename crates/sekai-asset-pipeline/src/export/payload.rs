@@ -27,7 +27,8 @@ use self::naming::{
     native_image_surrogate_public_target, text_asset_public_bytes_target,
 };
 use super::paths::{
-    assetbundle_typetree_output_path, named_subasset_output_path, native_object_output_path,
+    assetbundle_typetree_output_path, named_subasset_output_path, native_container_output_path,
+    native_object_output_path,
 };
 use super::types::{
     NativeImageEncodeSettings, NativeInMemoryMediaSource, NativeObjectExportOptions,
@@ -100,7 +101,13 @@ fn claim_native_payload_target(
     asset: &UnityAssetInfo,
     read_output: &UnityObjectReadOutput,
 ) -> Result<Option<PathBuf>, ExportPipelineError> {
-    let target = native_object_output_path(
+    // One MonoBehaviour in a `.asset` is that file, whatever `m_Name` says.
+    let output_path = if path_state.container_named.contains(&asset.index) {
+        native_container_output_path
+    } else {
+        native_object_output_path
+    };
+    let target = output_path(
         options.output_dir,
         options.export_path,
         options.strip_path_prefix,

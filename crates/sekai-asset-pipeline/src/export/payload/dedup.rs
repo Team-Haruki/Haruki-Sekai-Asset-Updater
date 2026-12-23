@@ -29,6 +29,14 @@ impl NativeSemanticExportPathState {
         self
     }
 
+    pub(crate) fn with_container_named(
+        mut self,
+        container_named: std::collections::HashSet<usize>,
+    ) -> Self {
+        self.container_named = container_named;
+        self
+    }
+
     pub(crate) fn claim_payload(
         &mut self,
         path: PathBuf,

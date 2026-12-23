@@ -995,7 +995,7 @@ dependencies = [
 
 [[package]]
 name = "haruki-sekai-asset-updater"
-version = "7.15.0"
+version = "7.16.0"
 dependencies = [
  "aes",
  "axum",

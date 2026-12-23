@@ -20,6 +20,33 @@ pub(super) fn native_object_output_path(
     payload_kind: Option<&str>,
     suggested_extension: Option<&str>,
 ) -> PathBuf {
+    let path = native_container_output_path(
+        output_dir,
+        export_path,
+        strip_path_prefix,
+        by_category,
+        asset,
+        payload_kind,
+        suggested_extension,
+    );
+    // A motion sits next to its clip's container, beside the meta object the
+    // game reads its fade times from.
+    if payload_kind == Some(super::live2d_motion::LIVE2D_MOTION_PAYLOAD_KIND) {
+        return path;
+    }
+    semantic_assetstudio_object_output_path(path, asset)
+}
+
+/// The path an object gets when it is named after its container.
+pub(super) fn native_container_output_path(
+    output_dir: &Path,
+    export_path: &str,
+    strip_path_prefix: &str,
+    by_category: bool,
+    asset: &UnityAssetInfo,
+    payload_kind: Option<&str>,
+    suggested_extension: Option<&str>,
+) -> PathBuf {
     let container = asset
         .container
         .as_deref()
@@ -39,12 +66,7 @@ pub(super) fn native_object_output_path(
     if !extension.is_empty() {
         path.set_extension(extension.trim_start_matches('.'));
     }
-    // A motion sits next to its clip's container, beside the meta object the
-    // game reads its fade times from.
-    if payload_kind == Some(super::live2d_motion::LIVE2D_MOTION_PAYLOAD_KIND) {
-        return path;
-    }
-    semantic_assetstudio_object_output_path(path, asset)
+    path
 }
 
 pub(super) fn semantic_assetstudio_object_output_path(
@@ -583,6 +605,47 @@ pub(super) fn plan_native_texture_naming(
 fn texture_name_matches_container_stem(name: &str, container_stem: &str) -> bool {
     assetstudio_fix_file_name(name).to_lowercase()
         == assetstudio_fix_file_name(container_stem).to_lowercase()
+}
+
+/// The MonoBehaviours that are named after their container whatever their own
+/// name says.
+///
+/// The game loads a `.asset` file by its container path and never looks at
+/// `m_Name`, so a wrong name goes unnoticed on its side: the episodes of event
+/// 168 are called `event_167_01` and so on. Going by the name moved such a file
+/// to `<container>.assets/monobehaviour/<name>.json`, where nobody looks for it.
+///
+/// Only a `.asset` with one MonoBehaviour is clear. With several, the name tells
+/// the main object from its sub-objects. In a `.prefab` they are components of
+/// game objects, and the container is not one of them.
+pub(super) fn plan_container_named_mono_behaviours(assets: &[UnityAssetInfo]) -> HashSet<usize> {
+    let mut by_container: std::collections::HashMap<String, Vec<usize>> =
+        std::collections::HashMap::new();
+    for asset in assets {
+        if !is_mono_behaviour_asset(asset) {
+            continue;
+        }
+        let Some(container) = asset.container.as_deref() else {
+            continue;
+        };
+        let container = container.trim().to_lowercase();
+        if container.ends_with(".asset") {
+            by_container.entry(container).or_default().push(asset.index);
+        }
+    }
+    by_container
+        .into_values()
+        .filter(|indices| indices.len() == 1)
+        .flatten()
+        .collect()
+}
+
+fn is_mono_behaviour_asset(asset: &UnityAssetInfo) -> bool {
+    asset
+        .asset_type
+        .as_deref()
+        .map(normalize_assetstudio_type_name)
+        .is_some_and(|normalized| matches!(normalized.as_str(), "monobehaviour" | "monobehavior"))
 }
 
 fn is_plain_texture2d_asset(asset: &UnityAssetInfo) -> bool {
