@@ -839,7 +839,8 @@ impl AssetExecutionContext {
                     .min(u128::from(u64::MAX)) as u64,
             );
         }
-        if let Some(shared) = SharedFiles::of(app_config, region_name, region) {
+        let shared = SharedFiles::of(app_config, region_name, region);
+        if let Some(shared) = shared.filter(SharedFiles::has_sources) {
             let share_started = Instant::now();
             let files = scoped_upload_files(
                 &job.payload_export.native_written_files,

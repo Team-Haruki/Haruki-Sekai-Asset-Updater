@@ -1,16 +1,23 @@
-//! Regions keeping one copy of the exported files they have in common.
+//! One copy of the exported files that have the same content.
 //!
 //! Most of what two regions export is the same to the last byte: cards without
-//! text, songs, voices, videos. Such a file becomes a hard link to the other
-//! region's. A localized one differs, and stays a file of its own.
+//! text, songs, voices, videos. A region also has many files twice, such as a
+//! texture that several bundles bring along. Such files become hard links to one
+//! of them. A localized one differs, and stays a file of its own.
+//!
+//! A file that was just exported is only looked for under the same name. A job
+//! of its own finds the others: that takes reading most of what there is.
 
+use std::cmp::Reverse;
+use std::collections::HashMap;
 use std::fs::Metadata;
-use std::path::{Component, Path, PathBuf};
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use sekai_asset_pipeline::{files_are_identical, PendingFile};
+use sekai_asset_pipeline::{files_are_identical, hash_file, PendingFile};
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::core::config::{AppConfig, RegionConfig};
@@ -35,30 +42,37 @@ const DELIVERY_DIRS: [&str; 5] = [
 /// Comparing is reading, and the files are being served meanwhile.
 const SHARE_WORKERS: usize = 8;
 
-/// A region's export directory and those it can share files with.
+/// What a region has exported.
 #[derive(Debug, Clone)]
-pub(super) struct SharedFiles {
+struct ExportTree {
     root: PathBuf,
     /// What is below `root` but not an export: the download record, and the raw
     /// bundles, which are shared by their own rules.
     excluded: Vec<PathBuf>,
-    sources: Vec<PathBuf>,
+}
+
+/// A region's exports and those it can share files with.
+#[derive(Debug, Clone)]
+pub(super) struct SharedFiles {
+    own: ExportTree,
+    sources: Vec<ExportTree>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct ShareSummary {
     pub(super) files: u64,
     pub(super) linked: u64,
-    /// The size of the files that were replaced by a link.
-    pub(super) linked_bytes: u64,
-    /// Files that had a link to another region's before.
+    /// The size of the replaced files that had no other name. One that another
+    /// region still has takes its space until that region shares too.
+    pub(super) freed_bytes: u64,
+    /// Files that were a link before.
     pub(super) already_linked: u64,
     pub(super) failed: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Shared {
-    Linked(u64),
+    Linked { freed_bytes: u64 },
     Already,
     No,
 }
@@ -67,9 +81,9 @@ impl ShareSummary {
     fn add(&mut self, path: &Path, result: std::io::Result<Shared>) {
         self.files += 1;
         match result {
-            Ok(Shared::Linked(bytes)) => {
+            Ok(Shared::Linked { freed_bytes }) => {
                 self.linked += 1;
-                self.linked_bytes += bytes;
+                self.freed_bytes += freed_bytes;
             }
             Ok(Shared::Already) => self.already_linked += 1,
             Ok(Shared::No) => {}
@@ -81,29 +95,75 @@ impl ShareSummary {
     }
 }
 
+impl ExportTree {
+    /// `None` for a region that exports nothing.
+    fn of(region_name: &str, region: &RegionConfig) -> Option<Self> {
+        let raw_bundles = region.export.raw_bundles.as_ref();
+        let catalog_dir = raw_bundles.and_then(|raw| raw.catalog_dir.clone());
+        let record = region.paths.downloaded_asset_record_file.clone();
+        let excluded = catalog_dir.into_iter().chain(record).map(PathBuf::from);
+        Some(Self {
+            root: region.paths.asset_save_dir.as_ref()?.into(),
+            excluded: excluded
+                .chain(raw_bundle_root(region_name, region).ok())
+                .collect(),
+        })
+    }
+
+    /// Where an export is below the region's directory. `None` for any other
+    /// file: the updater appends to its own files in place.
+    fn relative<'a>(&self, file: &'a Path) -> Option<&'a Path> {
+        let relative = file.strip_prefix(&self.root).ok()?;
+        let is_nested = relative.components().nth(1).is_some();
+        let is_excluded = self.excluded.iter().any(|path| file.starts_with(path));
+        (is_nested && !is_excluded && !is_hidden(relative)).then_some(relative)
+    }
+
+    /// Finds the exports below `dir`. The region may be exporting meanwhile, so
+    /// what is gone again is no error.
+    fn walk(
+        &self,
+        dir: &Path,
+        stopped: &impl Fn() -> bool,
+        found: &mut impl FnMut(PathBuf, &Metadata),
+    ) -> std::io::Result<()> {
+        for entry in unless_gone(std::fs::read_dir(dir))?.into_iter().flatten() {
+            if stopped() {
+                return Ok(());
+            }
+            let entry = entry?;
+            let (path, kind) = (entry.path(), entry.file_type()?);
+            if kind.is_dir() && !is_hidden(&path) && !self.excluded.contains(&path) {
+                self.walk(&path, stopped, found)?;
+            } else if kind.is_file() && self.relative(&path).is_some() {
+                if let Some(metadata) = unless_gone(entry.metadata())? {
+                    found(path, &metadata);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 impl SharedFiles {
-    /// `None` for a region that shares with no other.
+    /// `None` for a region that exports nothing.
     pub(super) fn of(
         app_config: &AppConfig,
         region_name: &str,
         region: &RegionConfig,
     ) -> Option<Self> {
-        let dir = |region: &RegionConfig| region.paths.asset_save_dir.as_ref().map(PathBuf::from);
-        let regions = region.export.share_with.iter();
-        let sources: Vec<_> = regions
-            .filter_map(|name| dir(app_config.regions.get(name)?))
-            .collect();
-        let catalog_dir = region.export.raw_bundles.as_ref();
-        let catalog_dir = catalog_dir.and_then(|raw| raw.catalog_dir.clone());
-        let record = region.paths.downloaded_asset_record_file.clone();
-        let excluded = catalog_dir.into_iter().chain(record).map(PathBuf::from);
-        (!sources.is_empty()).then_some(Self {
-            root: dir(region)?,
-            excluded: excluded
-                .chain(raw_bundle_root(region_name, region).ok())
-                .collect(),
-            sources,
+        let sources = region.export.share_with.iter();
+        let sources =
+            sources.filter_map(|name| ExportTree::of(name, app_config.regions.get(name)?));
+        Some(Self {
+            own: ExportTree::of(region_name, region)?,
+            sources: sources.collect(),
         })
+    }
+
+    /// Whether the region shares files with others.
+    pub(super) fn has_sources(&self) -> bool {
+        !self.sources.is_empty()
     }
 
     /// Shares files that were just exported. One that cannot be shared stays as
@@ -135,63 +195,37 @@ impl SharedFiles {
             if are_one_file(&theirs, &ours) {
                 return Ok(Shared::Already);
             }
-            // Linked before it is compared: the other region may replace its
-            // file at any time, but nothing ever writes into this one.
-            let link = PendingFile::new(file);
-            match std::fs::hard_link(&candidate, link.path()) {
-                Ok(()) => {}
-                Err(error)
-                    if matches!(
-                        error.kind(),
-                        std::io::ErrorKind::NotFound | std::io::ErrorKind::CrossesDevices
-                    ) =>
-                {
-                    continue
-                }
-                Err(error) => return Err(error),
-            }
-            if files_are_identical(link.path(), file)? {
-                std::fs::rename(link.path(), file)?;
-                return Ok(Shared::Linked(ours.len()));
+            let result = replace_with_link(file, &candidate)?;
+            if result != Shared::No {
+                return Ok(result);
             }
         }
         Ok(Shared::No)
     }
 
-    /// Where the other regions would have this file. Empty for a file that is
-    /// not an export: the updater appends to its own files in place.
+    /// Where the other regions would have this file.
     fn candidates(&self, file: &Path) -> Vec<PathBuf> {
-        let Ok(relative) = file.strip_prefix(&self.root) else {
+        let Some(relative) = self.own.relative(file) else {
             return Vec::new();
         };
-        let mut parts = relative.components();
-        let Some(Component::Normal(first)) = parts.next() else {
-            return Vec::new();
-        };
-        let rest = parts.as_path();
-        let is_excluded = self.excluded.iter().any(|path| file.starts_with(path));
-        if rest.as_os_str().is_empty() || is_hidden(relative) || is_excluded {
-            return Vec::new();
-        }
+        let mut dirs = DELIVERY_DIRS.iter();
+        let name = dirs.find_map(|dir| relative.strip_prefix(dir).ok());
+        let name = name.unwrap_or(relative);
         let mut places = vec![relative.to_path_buf()];
-        if DELIVERY_DIRS.iter().any(|dir| first == *dir) {
-            let others = DELIVERY_DIRS.iter().filter(|dir| first != **dir);
-            places.extend(others.map(|dir| Path::new(dir).join(rest)));
-            places.push(rest.to_path_buf());
-        } else {
-            places.extend(
-                DELIVERY_DIRS
-                    .iter()
-                    .map(|dir| Path::new(dir).join(relative)),
-            );
-        }
+        let others = DELIVERY_DIRS.iter().map(|dir| Path::new(dir).join(name));
+        let others = others.chain([name.to_path_buf()]);
+        places.extend(others.filter(|place| place != relative));
         let sources = self.sources.iter();
         sources
-            .flat_map(|source| places.iter().map(move |place| source.join(place)))
+            .flat_map(|source| {
+                let places = places.iter().map(|place| source.root.join(place));
+                places.filter(|place| source.relative(place).is_some())
+            })
             .collect()
     }
 
-    /// Shares every file the region has.
+    /// Shares every file the region has with any that has the same content, its
+    /// own ones included.
     fn share_tree(
         &self,
         stopped: impl Fn() -> bool + Sync,
@@ -199,62 +233,212 @@ impl SharedFiles {
     ) -> std::io::Result<ShareSummary> {
         const REPORT_INTERVAL: Duration = Duration::from_secs(30);
 
-        // Bounded: a region has millions of files.
-        let (sender, receiver) = mpsc::sync_channel::<PathBuf>(1024);
-        let receiver = Mutex::new(receiver);
+        let groups = self.files_by_length(&stopped)?.into_values();
+        let groups = Mutex::new(groups.filter(|files| files.values().any(StoredFile::is_ours)));
         let progress = Mutex::new((ShareSummary::default(), Instant::now()));
-        let locked = || progress.lock().unwrap_or_else(PoisonError::into_inner);
-        let work = || loop {
-            let next = receiver.lock().unwrap_or_else(PoisonError::into_inner);
-            let Ok(file) = next.recv() else { return };
-            drop(next);
-            // The walk ends too, but not before its queue is empty.
-            if stopped() {
-                continue;
-            }
-            let result = self.share(&file);
-            let mut progress = locked();
-            progress.0.add(&file, result);
+        let add = |file: &Path, result| {
+            let mut progress = locked(&progress);
+            progress.0.add(file, result);
             if progress.1.elapsed() >= REPORT_INTERVAL {
                 progress.1 = Instant::now();
                 report(&progress.0);
             }
         };
-        let walked = std::thread::scope(|scope| {
+        let work = || loop {
+            let next = locked(&groups).next();
+            let Some(files) = next.filter(|_| !stopped()) else {
+                return;
+            };
+            share_same_content(files, &stopped, &add);
+        };
+        std::thread::scope(|scope| {
             for _ in 0..SHARE_WORKERS {
                 scope.spawn(work);
             }
-            let walked = self.walk(&self.root, &stopped, &mut |file| {
-                // The workers outlive the walk.
-                let _ = sender.send(file);
-            });
-            drop(sender);
-            walked
         });
-        walked.map(|()| locked().0)
+        let summary = locked(&progress).0;
+        Ok(summary)
     }
 
-    fn walk(
+    /// The files of all the regions, those together that could be the same: a
+    /// link cannot lead to another device.
+    fn files_by_length(
         &self,
-        dir: &Path,
-        stopped: &impl Fn() -> bool,
-        found: &mut impl FnMut(PathBuf),
-    ) -> std::io::Result<()> {
-        // Read to the end first: sharing changes the directory.
-        let entries = std::fs::read_dir(dir)?.collect::<std::io::Result<Vec<_>>>()?;
-        for entry in entries {
-            if stopped() {
-                return Ok(());
-            }
-            let (path, kind) = (entry.path(), entry.file_type()?);
-            if kind.is_file() {
-                found(path);
-            } else if kind.is_dir() && !is_hidden(&path) && !self.excluded.contains(&path) {
-                self.walk(&path, stopped, found)?;
+        stopped: &(impl Fn() -> bool + Sync),
+    ) -> std::io::Result<HashMap<(u64, u64), StoredFiles>> {
+        std::fs::metadata(&self.own.root)?;
+        let found = Mutex::new(HashMap::<_, StoredFiles>::new());
+        let sources = self.sources.iter().enumerate();
+        let trees = sources.map(|(source, tree)| (tree, Some(source)));
+        let walk_found = &found;
+        std::thread::scope(|scope| {
+            let walks: Vec<_> = trees
+                .chain([(&self.own, None)])
+                .map(|(tree, source)| {
+                    let mut add = move |path, metadata: &Metadata| {
+                        if metadata.len() > 0 {
+                            let mut found = locked(walk_found);
+                            let id = file_id(metadata);
+                            let device = id.map_or(0, |(device, _)| device);
+                            let files = found.entry((device, metadata.len())).or_default();
+                            // Without an ID every name is a file of its own.
+                            let number = id.map_or(files.len() as u64, |(_, number)| number);
+                            files.entry(number).or_default().add(path, metadata, source);
+                        }
+                    };
+                    scope.spawn(move || tree.walk(&tree.root, stopped, &mut add))
+                })
+                .collect();
+            let mut walks = walks.into_iter().map(|walk| walk.join());
+            walks.try_for_each(|walked| {
+                walked.unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+            })
+        })?;
+        Ok(found.into_inner().unwrap_or_else(PoisonError::into_inner))
+    }
+}
+
+/// A file on disk, and the names that were found for it.
+#[derive(Debug, Default)]
+struct StoredFile {
+    links: u64,
+    /// In the region's own directory. These are the ones to replace.
+    ours: Vec<PathBuf>,
+    /// The first of the other regions that has the file, and a name it has there.
+    theirs: Option<(usize, PathBuf)>,
+}
+
+/// Files on one device by their number.
+type StoredFiles = HashMap<u64, StoredFile>;
+
+impl StoredFile {
+    fn add(&mut self, path: PathBuf, metadata: &Metadata, source: Option<usize>) {
+        self.links = links(metadata);
+        let Some(source) = source else {
+            return self.ours.push(path);
+        };
+        let known = self.theirs.as_ref();
+        if known.is_none_or(|(known, _)| source < *known) {
+            self.theirs = Some((source, path));
+        }
+    }
+
+    fn is_ours(&self) -> bool {
+        !self.ours.is_empty()
+    }
+
+    /// The region's own name first: nobody else replaces the file there.
+    fn name(&self) -> Option<&Path> {
+        let theirs = self.theirs.as_ref().map(|(_, path)| path);
+        self.ours.first().or(theirs).map(PathBuf::as_path)
+    }
+}
+
+/// Makes one file of those with the same content, as far as they are the
+/// region's own, and tells `add` what became of each of its names.
+fn share_same_content(
+    files: StoredFiles,
+    stopped: &impl Fn() -> bool,
+    add: &impl Fn(&Path, std::io::Result<Shared>),
+) {
+    let is_single = files.len() == 1;
+    let mut by_content = HashMap::<_, Vec<_>>::new();
+    for (number, file) in files {
+        if stopped() {
+            return;
+        }
+        let Some(name) = file.name() else { continue };
+        let content = if is_single {
+            Ok(Some(String::new()))
+        } else {
+            unless_gone(hash_file(name)).map(|hash| hash.map(|(_, hash)| hash))
+        };
+        match content {
+            Ok(Some(content)) => by_content.entry(content).or_default().push((number, file)),
+            Ok(None) => {}
+            Err(error) => add(name, Err(error)),
+        }
+    }
+    for same in by_content.into_values() {
+        // Another region's before one that only this region has, because that
+        // region need not share with this one. Of its files the one with the most
+        // names, so that the next region to share chooses the same.
+        let kept = same.iter().enumerate();
+        let kept = kept.min_by_key(|(_, (number, file))| {
+            let source = file.theirs.as_ref().map(|(source, _)| *source);
+            (source.unwrap_or(usize::MAX), Reverse(file.links), *number)
+        });
+        let Some((kept, target)) = kept.and_then(|(at, (_, file))| Some((at, file.name()?))) else {
+            continue;
+        };
+        for (at, (_, file)) in same.iter().enumerate() {
+            for name in &file.ours {
+                if stopped() {
+                    return;
+                }
+                add(
+                    name,
+                    match file.links {
+                        _ if at != kept => replace_with_link(name, target),
+                        1 => Ok(Shared::No),
+                        _ => Ok(Shared::Already),
+                    },
+                );
             }
         }
-        Ok(())
     }
+}
+
+/// Makes `file` a name of `other`, if they have the same content.
+fn replace_with_link(file: &Path, other: &Path) -> std::io::Result<Shared> {
+    // Linked before it is compared: another region may replace its file at any
+    // time, but nothing ever writes into this one.
+    let link = PendingFile::new(file);
+    match std::fs::hard_link(other, link.path()) {
+        Ok(()) => {}
+        Err(error)
+            if matches!(
+                error.kind(),
+                ErrorKind::NotFound | ErrorKind::CrossesDevices | ErrorKind::TooManyLinks
+            ) =>
+        {
+            return Ok(Shared::No)
+        }
+        Err(error) => return Err(error),
+    }
+    if !files_are_identical(link.path(), file)? {
+        return Ok(Shared::No);
+    }
+    let replaced = std::fs::symlink_metadata(file)?;
+    std::fs::rename(link.path(), file)?;
+    let freed_bytes = if links(&replaced) == 1 {
+        replaced.len()
+    } else {
+        0
+    };
+    Ok(Shared::Linked { freed_bytes })
+}
+
+/// How many names a file has.
+#[cfg(unix)]
+fn links(metadata: &Metadata) -> u64 {
+    std::os::unix::fs::MetadataExt::nlink(metadata)
+}
+
+#[cfg(not(unix))]
+fn links(_: &Metadata) -> u64 {
+    1
+}
+
+fn unless_gone<T>(result: std::io::Result<T>) -> std::io::Result<Option<T>> {
+    match result {
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+        result => result.map(Some),
+    }
+}
+
+fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// Unknown on some systems. The file is then linked once more, which changes
@@ -279,7 +463,7 @@ impl Drop for StopOnDrop {
 }
 
 impl AssetExecutionContext {
-    /// Shares what the region exported before it was told to share.
+    /// Shares all that the region has exported.
     pub async fn share_exported_files(
         self,
         app_config: &AppConfig,
@@ -293,7 +477,7 @@ impl AssetExecutionContext {
             Self::send_progress(&progress, update);
         };
         let Some(shared) = SharedFiles::of(app_config, &self.region_name, &self.region) else {
-            send("the region shares files with no other".to_string());
+            send("the region exports no files".to_string());
             return Ok(ExecutionSummary::default());
         };
         let region = self.region_name.clone();
@@ -329,12 +513,12 @@ fn describe(summary: &ShareSummary) -> String {
     let ShareSummary {
         files,
         linked,
-        linked_bytes,
+        freed_bytes,
         already_linked,
         failed,
     } = summary;
     format!(
-        "{files} files checked: {linked} linked ({linked_bytes} bytes), \
+        "{files} files checked: {linked} linked, {freed_bytes} bytes freed, \
          {already_linked} linked before, {failed} failed"
     )
 }
@@ -450,7 +634,7 @@ mod tests {
         let expected = ShareSummary {
             files: 6,
             linked: 2,
-            linked_bytes: 16,
+            freed_bytes: 16,
             already_linked: 0,
             failed: 0,
         };
@@ -495,7 +679,7 @@ mod tests {
         for region in ["jp", "tw"] {
             setup.write(&format!("{region}/meta/record.json"), "{}");
             setup.write(&format!("{region}/startapp/deep/er/a.png"), "a");
-            setup.write(&format!("{region}/ondemand/b.mp3"), "b");
+            setup.write(&format!("{region}/ondemand/b.mp3"), "bb");
             setup.write(&format!("{region}/record.json"), "{}");
             setup.write(&format!("{region}/.manifest.jsonl"), "{}");
             setup.write(&format!("{region}/startapp/.tmp-1-1.png"), "half");
@@ -517,7 +701,7 @@ mod tests {
         assert_eq!(result.unwrap().queued_downloads, 0);
         let last = messages.last().unwrap();
         assert!(
-            last.contains(": 2 linked (2 bytes), 0 linked before, 0 failed"),
+            last.contains(": 2 linked, 3 bytes freed, 0 linked before, 0 failed"),
             "{last}"
         );
         assert!(setup.is_link("tw/startapp/deep/er/a.png", "jp/startapp/deep/er/a.png"));
@@ -539,10 +723,13 @@ mod tests {
 
     #[tokio::test]
     async fn a_job_without_work_or_with_an_error_says_so() {
-        let setup = Setup::new();
+        let mut setup = Setup::new();
         let (result, messages) = setup.run("jp", false).await;
         result.unwrap();
-        assert_eq!(messages, ["the region shares files with no other"]);
+        assert_eq!(
+            messages.last().unwrap(),
+            "0 files checked: 0 linked, 0 bytes freed, 0 linked before, 0 failed"
+        );
 
         let (result, _) = setup.run("tw", true).await;
         assert!(matches!(result, Err(AssetExecutionError::Cancelled)));
@@ -550,6 +737,147 @@ mod tests {
         std::fs::remove_dir(setup.path("tw")).unwrap();
         let (result, _) = setup.run("tw", false).await;
         assert!(matches!(result, Err(AssetExecutionError::BlockingTask(_))));
+
+        let tw = setup.config.regions.get_mut("tw").unwrap();
+        tw.paths.asset_save_dir = None;
+        let (result, messages) = setup.run("tw", false).await;
+        result.unwrap();
+        assert_eq!(messages, ["the region exports no files"]);
+    }
+
+    #[test]
+    fn a_job_finds_the_same_content_under_any_name() {
+        let setup = Setup::new();
+        // jp does not share with tw, so its file is the one to keep, even if ours
+        // has more names.
+        let jp = setup.write("jp/startapp/kept.png", "kept in jp");
+        for path in ["tw/startapp/ours.png", "tw/startapp/ours_2.png"] {
+            setup.write(path, "kept in jp");
+        }
+        let elsewhere = setup.path("en/startapp/ours.png");
+        std::fs::create_dir_all(elsewhere.parent().unwrap()).unwrap();
+        std::fs::hard_link(setup.path("tw/startapp/ours.png"), elsewhere).unwrap();
+        for (path, content) in [
+            ("tw/ondemand/live/one/house.png", "house"),
+            ("tw/ondemand/live/two/house.png", "house"),
+            ("tw/ondemand/live/three/house_2.png", "house"),
+            ("tw/ondemand/live/four/house.png", "HOUSE"),
+            ("tw/ondemand/voice/a.mp3", "a voice"),
+            ("jp/additionalvoice/talk/b.mp3", "a voice"),
+            ("en/startapp/only/en.png", "same in en"),
+            ("en/startapp/only/en_2.png", "same in en"),
+            ("tw/startapp/alone.png", "nothing is as long as this"),
+            ("tw/startapp/empty.png", ""),
+            ("jp/startapp/empty.png", ""),
+        ] {
+            setup.write(path, content);
+        }
+        let share = || setup.shared().share_tree(|| false, |_| {}).unwrap();
+        let expected = ShareSummary {
+            files: 8,
+            linked: 5,
+            freed_bytes: 27,
+            already_linked: 0,
+            failed: 0,
+        };
+        assert_eq!(share(), expected);
+        let houses = ["one/house.png", "two/house.png", "three/house_2.png"];
+        for house in houses {
+            let house = format!("tw/ondemand/live/{house}");
+            assert!(setup.is_link(&house, "tw/ondemand/live/one/house.png"));
+            assert_eq!(std::fs::read(setup.path(&house)).unwrap(), b"house");
+        }
+        for path in ["tw/startapp/ours.png", "tw/startapp/ours_2.png"] {
+            assert!(setup.is_link(path, "jp/startapp/kept.png"));
+        }
+        assert_eq!(std::fs::read(jp).unwrap(), b"kept in jp");
+        let other = std::fs::read(setup.path("tw/ondemand/live/four/house.png"));
+        assert_eq!(other.unwrap(), b"HOUSE");
+        assert!(setup.is_link("tw/ondemand/voice/a.mp3", "jp/additionalvoice/talk/b.mp3"));
+        assert!(
+            !setup.is_link("en/startapp/only/en.png", "en/startapp/only/en_2.png"),
+            "only the region's own files change"
+        );
+
+        let expected = ShareSummary {
+            files: 8,
+            already_linked: 6,
+            ..Default::default()
+        };
+        assert_eq!(share(), expected);
+    }
+
+    /// Each job changes one region. All of them must choose the same file, or
+    /// they would only pass the copies around.
+    #[test]
+    fn regions_agree_on_the_file_they_keep() {
+        let mut setup = Setup::new();
+        let regions = ["jp", "en", "tw"];
+        for region in regions {
+            let others = regions.iter().filter(|other| **other != region);
+            let share_with = others.map(|other| (*other).to_string()).collect();
+            let config = setup.config.regions.get_mut(region).unwrap();
+            config.export.share_with = share_with;
+            for copy in ["a", "b"] {
+                std::fs::create_dir_all(setup.path(&format!("{region}/ondemand/{copy}"))).unwrap();
+            }
+        }
+        // Two files of three names each, as sharing by name leaves them.
+        for copy in ["a", "b"] {
+            let first = setup.write(&format!("jp/ondemand/{copy}/1.png"), "picture");
+            for region in ["en", "tw"] {
+                let link = setup.path(&format!("{region}/ondemand/{copy}/1.png"));
+                std::fs::hard_link(&first, link).unwrap();
+            }
+        }
+        let mut freed = Vec::new();
+        for region in ["tw", "jp", "en"] {
+            let shared = SharedFiles::of(&setup.config, region, &setup.config.regions[region]);
+            let summary = shared.unwrap().share_tree(|| false, |_| {}).unwrap();
+            assert_eq!((summary.linked, summary.already_linked), (1, 1));
+            freed.push(summary.freed_bytes);
+        }
+        assert_eq!(freed, [0, 0, 7], "only the last name frees the space");
+        for region in regions {
+            for copy in ["a", "b"] {
+                assert!(setup.is_link(
+                    &format!("{region}/ondemand/{copy}/1.png"),
+                    "jp/ondemand/a/1.png"
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_read_or_replaced_stays() {
+        let setup = Setup::new();
+        let ours = setup.write("tw/startapp/a.png", "ours");
+        let theirs = setup.write("jp/startapp/a.png", "them");
+        assert_eq!(replace_with_link(&ours, &theirs).unwrap(), Shared::No);
+        let gone = setup.path("jp/startapp/gone.png");
+        assert_eq!(replace_with_link(&ours, &gone).unwrap(), Shared::No);
+        let no_dir = setup.path("tw/none/a.png");
+        assert!(replace_with_link(&no_dir, &ours).is_ok_and(|shared| shared == Shared::No));
+        assert!(replace_with_link(&ours, &setup.path("jp")).is_err());
+        assert_eq!(std::fs::read(&ours).unwrap(), b"ours");
+
+        // Found by the walk, then replaced by a directory.
+        let stored = |ours: &[&PathBuf], theirs: Option<&PathBuf>| StoredFile {
+            links: 1,
+            ours: ours.iter().map(|path| (*path).clone()).collect(),
+            theirs: theirs.map(|path| (0, path.clone())),
+        };
+        let files = StoredFiles::from([
+            (1, stored(&[&setup.path("tw/startapp")], None)),
+            (2, stored(&[], Some(&gone))),
+            (3, stored(&[&ours], None)),
+            (4, stored(&[], None)),
+        ]);
+        let summary = Mutex::new(ShareSummary::default());
+        let add = |path: &Path, result| locked(&summary).add(path, result);
+        share_same_content(files, &|| false, &add);
+        let summary = summary.into_inner().unwrap();
+        assert_eq!((summary.files, summary.failed), (2, 1));
     }
 
     #[test]
@@ -559,6 +887,18 @@ mod tests {
         setup.write("tw/startapp/a.png", "a");
         let summary = setup.shared().share_tree(|| true, |_| {}).unwrap();
         assert_eq!(summary, ShareSummary::default());
+
+        // Stopped at any later point, it leaves whole files behind.
+        for calls in 1..12 {
+            let left = std::sync::atomic::AtomicI32::new(calls);
+            let stopped = || left.fetch_sub(1, Ordering::SeqCst) <= 0;
+            setup.shared().share_tree(stopped, |_| {}).unwrap();
+            assert_eq!(
+                std::fs::read(setup.path("tw/startapp/a.png")).unwrap(),
+                b"a"
+            );
+        }
+        assert!(setup.is_link("tw/startapp/a.png", "jp/startapp/a.png"));
 
         let guard = StopOnDrop(Arc::default());
         let flag = guard.0.clone();

@@ -1,9 +1,7 @@
-use std::fs::{self, File};
-use std::io::Read;
+use std::fs;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
 use crate::{AssetCategory, ExportPipelineError, ProviderKind, ResolvedRelease};
 
@@ -140,27 +138,10 @@ fn canonicalize(path: &Path) -> Result<PathBuf, ExportPipelineError> {
 }
 
 fn hash_file(path: &Path) -> Result<(u64, String), ExportPipelineError> {
-    let mut file = File::open(path).map_err(|source| ExportPipelineError::Io {
+    crate::output::hash_file(path).map_err(|source| ExportPipelineError::Io {
         path: path.to_path_buf(),
         source,
-    })?;
-    let mut digest = Sha256::new();
-    let mut size = 0_u64;
-    let mut buffer = [0_u8; 64 * 1024];
-    loop {
-        let read = file
-            .read(&mut buffer)
-            .map_err(|source| ExportPipelineError::Io {
-                path: path.to_path_buf(),
-                source,
-            })?;
-        if read == 0 {
-            break;
-        }
-        digest.update(&buffer[..read]);
-        size += read as u64;
-    }
-    Ok((size, hex::encode(digest.finalize())))
+    })
 }
 
 /// Serializable result of processing one bundle.

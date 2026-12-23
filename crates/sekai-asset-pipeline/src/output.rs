@@ -11,6 +11,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::LazyLock;
 use std::time::SystemTime;
 
+use sha2::{Digest, Sha256};
+
 /// A file on its way to `target`. Dropped without [`commit`](Self::commit), it
 /// leaves nothing behind.
 #[derive(Debug)]
@@ -108,6 +110,22 @@ pub fn files_are_identical(left: &Path, right: &Path) -> io::Result<bool> {
     }
 }
 
+/// The length of a file and the SHA-256 of its content in hex.
+pub fn hash_file(path: &Path) -> io::Result<(u64, String)> {
+    let mut file = std::fs::File::open(path)?;
+    let mut digest = Sha256::new();
+    let mut size = 0;
+    let mut buffer = vec![0; COMPARE_BUFFER];
+    loop {
+        let read = read_full(&mut file, &mut buffer)?;
+        digest.update(&buffer[..read]);
+        size += read as u64;
+        if read < buffer.len() {
+            return Ok((size, hex::encode(digest.finalize())));
+        }
+    }
+}
+
 const COMPARE_BUFFER: usize = 128 * 1024;
 
 /// Fills the buffer unless the file ends, so that two reads of the same place
@@ -200,5 +218,12 @@ mod tests {
         assert!(!files_are_identical(&first, &file("changed", &changed)).unwrap());
         assert!(!files_are_identical(&first, &file("shorter", &long[1..])).unwrap());
         assert!(files_are_identical(&first, &dir.path().join("none")).is_err());
+
+        let expected = (long.len() as u64, hex::encode(Sha256::digest(&long)));
+        assert_eq!(hash_file(&first).unwrap(), expected);
+        let whole_buffer = file("whole", &long[..COMPARE_BUFFER]);
+        let expected = hex::encode(Sha256::digest(&long[..COMPARE_BUFFER]));
+        assert_eq!(hash_file(&whole_buffer).unwrap().1, expected);
+        assert!(hash_file(&dir.path().join("none")).is_err());
     }
 }
