@@ -6,9 +6,9 @@ use super::super::get_export_group;
 use super::super::paths::{
     assetstudio_fix_file_name, assetstudio_semantic_file_stem, default_extension_for_asset,
     named_subasset_output_path, native_object_output_extension, native_object_output_path,
-    normalize_semantic_path_component, plan_native_texture_naming, safe_payload_bundle_path,
-    semantic_assetstudio_object_output_path, static_known_payload_extension,
-    strip_container_prefix,
+    normalize_semantic_path_component, plan_container_named_mono_behaviours,
+    plan_native_texture_naming, safe_payload_bundle_path, semantic_assetstudio_object_output_path,
+    static_known_payload_extension, strip_container_prefix,
 };
 use super::super::selectors::{
     assetstudio_export_type_selector, assetstudio_type_selector_matches,
@@ -741,4 +741,47 @@ fn texture_naming_plan_ignores_non_texture_objects() {
     // prefab -- but its name still differs from the container, so it is renamed.
     assert!(!plan.uses_object_name(0));
     assert!(plan.uses_object_name(1));
+}
+
+fn mono_behaviour_asset(index: usize, name: &str, container: Option<&str>) -> UnityAssetInfo {
+    UnityAssetInfo {
+        container: container.map(str::to_string),
+        asset_type: Some("MonoBehaviour".to_string()),
+        type_id: 114,
+        ..texture_asset(index, name, "")
+    }
+}
+
+#[test]
+fn lone_mono_behaviour_of_an_asset_file_is_named_after_its_container() {
+    // JP and EN event 168: every episode carries the name of event 167.
+    let scenario =
+        "assets/sekai/assetbundle/resources/ondemand/event_story/event_cheerheart_2025/scenario";
+    let first = format!("{scenario}/event_168_01.asset");
+    let second = format!("{scenario}/event_168_02.ASSET ");
+    let assets = vec![
+        mono_behaviour_asset(3, "event_167_01", Some(&first)),
+        mono_behaviour_asset(4, "event_167_02", Some(&second)),
+        // Another kind of object in the same file does not make it ambiguous.
+        texture_asset(5, "event_167_01", &first),
+    ];
+
+    let plan = plan_container_named_mono_behaviours(&assets);
+
+    assert_eq!(plan, [3, 4].into_iter().collect());
+}
+
+#[test]
+fn mono_behaviours_that_share_a_container_or_sit_in_a_prefab_keep_their_own_name() {
+    let shared =
+        "assets/sekai/assetbundle/resources/ondemand/scenario/background/bg_a000101/volume.asset";
+    let prefab = "assets/sekai/assetbundle/resources/ondemand/scenario/effect/fire/fire.prefab";
+    let assets = vec![
+        mono_behaviour_asset(0, "volume", Some(shared)),
+        mono_behaviour_asset(1, "Bloom", Some(shared)),
+        mono_behaviour_asset(2, "FireController", Some(prefab)),
+        mono_behaviour_asset(3, "NoContainer", None),
+    ];
+
+    assert!(plan_container_named_mono_behaviours(&assets).is_empty());
 }

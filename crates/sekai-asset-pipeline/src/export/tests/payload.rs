@@ -203,6 +203,85 @@ fn native_raw_rgba_payload_writes_configured_image_formats_directly() {
 }
 
 #[test]
+fn scenario_with_a_wrong_name_is_written_to_its_container_path() {
+    let dir = tempdir().unwrap();
+    let region = processing_pipeline_options().region;
+    let read_kinds = BTreeMap::new();
+    let options = NativeObjectExportOptions {
+        output_dir: dir.path(),
+        export_path: "event_story/event_cheerheart_2025/scenario",
+        strip_path_prefix: "assets/sekai/assetbundle/resources",
+        region: &region,
+        read_kinds: &read_kinds,
+        image_format: "raw_rgba",
+        read_batch_size: 16,
+        image_encode: &NativeImageEncodeSettings::default(),
+    };
+    let asset = UnityAssetInfo {
+        index: 0,
+        name: Some("event_167_01".to_string()),
+        container: Some(
+            "assets/sekai/assetbundle/resources/ondemand/event_story/event_cheerheart_2025/scenario/event_168_01.asset"
+                .to_string(),
+        ),
+        asset_type: Some("MonoBehaviour".to_string()),
+        type_id: 114,
+        path_id: 123,
+        unique_id: None,
+        size: 16,
+        source_file: None,
+    };
+    // The content stays as it is, the wrong `ScenarioId` included.
+    let payload = br#"{"m_Name":"event_167_01","ScenarioId":"event_167_01"}"#.to_vec();
+    let read_output = UnityObjectReadOutput {
+        response: UnityObjectReadResponse {
+            success: true,
+            asset: Some(asset.clone()),
+            payload_kind: Some("typetree_json".to_string()),
+            payload_len: payload.len() as i64,
+            suggested_extension: Some(".json".to_string()),
+            warnings: Vec::new(),
+            phase_ms: HashMap::new(),
+            error: None,
+            duration_ms: None,
+        },
+        payload: payload.into(),
+    };
+    let write = |mut state: NativeSemanticExportPathState| {
+        write_native_object_payload(&options, &mut state, &asset, &read_output).unwrap();
+        state
+            .written_files
+            .iter()
+            .map(|path| {
+                path.strip_prefix(dir.path())
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('\\', "/")
+            })
+            .collect::<Vec<_>>()
+    };
+
+    let planned = NativeSemanticExportPathState::default().with_container_named(
+        super::super::paths::plan_container_named_mono_behaviours(std::slice::from_ref(&asset)),
+    );
+    let container_path = write(planned);
+    let own_name = write(NativeSemanticExportPathState::default());
+
+    let base = "event_story/event_cheerheart_2025/scenario/event_168_01";
+    assert_eq!(container_path.len(), 1);
+    assert!(
+        container_path[0].ends_with(&format!("{base}.json")),
+        "{container_path:?}"
+    );
+    assert!(
+        own_name[0].ends_with(&format!("{base}.assets/monobehaviour/event_167_01.json")),
+        "{own_name:?}"
+    );
+    let written = std::fs::read_to_string(dir.path().join(&container_path[0])).unwrap();
+    assert!(written.contains(r#""ScenarioId""#));
+}
+
+#[test]
 fn native_image_object_payload_is_encoded_and_written_during_export() {
     let dir = tempdir().unwrap();
     let region = processing_pipeline_options().region;

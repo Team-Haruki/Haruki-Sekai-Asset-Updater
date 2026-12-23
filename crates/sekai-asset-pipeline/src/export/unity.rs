@@ -35,7 +35,7 @@ use super::live2d_motion::{
     BundleLive2dMotions, LIVE2D_MOTION_EXTENSION, LIVE2D_MOTION_PAYLOAD_KIND,
 };
 use super::merge_phase_ms;
-use super::paths::plan_native_texture_naming;
+use super::paths::{plan_container_named_mono_behaviours, plan_native_texture_naming};
 use super::payload::playable::{is_playable_mono_typetree, write_assetstudio_playable_payloads};
 use super::payload::write_native_object_payload;
 use super::selectors::{
@@ -166,7 +166,8 @@ fn call_unity_rs_object_export(
         native_read_batch_size_for_assets(options.read_batch_size, &readable_assets);
     let texture_naming = plan_native_texture_naming(&assets, options.strip_path_prefix);
     let mut path_state = NativeSemanticExportPathState::with_registry(path_registry.clone())
-        .with_texture_naming(texture_naming);
+        .with_texture_naming(texture_naming)
+        .with_container_named(plan_container_named_mono_behaviours(&assets));
     let mut playable_outputs = Vec::new();
     let mut live2d_motions = readable_assets
         .iter()
