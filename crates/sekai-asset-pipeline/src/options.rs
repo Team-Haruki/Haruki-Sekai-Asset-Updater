@@ -244,6 +244,8 @@ pub enum ImageFormat {
 pub struct VideoExportOptions {
     pub formats: Vec<VideoFormat>,
     pub direct_mp4: bool,
+    /// Constant quality of the H.264 in an MP4: lower is better and larger.
+    pub crf: u8,
 }
 
 impl VideoExportOptions {
@@ -311,6 +313,7 @@ mod tests {
         let video = VideoExportOptions {
             formats: vec![VideoFormat::Mp4, VideoFormat::M2v, VideoFormat::Mp4],
             direct_mp4: true,
+            crf: 18,
         };
         assert!(video.writes_mp4());
         assert!(video.writes_m2v());

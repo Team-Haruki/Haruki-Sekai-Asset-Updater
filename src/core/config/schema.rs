@@ -1083,6 +1083,8 @@ impl ImageExportConfig {
 pub struct VideoExportConfig {
     pub formats: Vec<VideoOutputFormat>,
     pub direct_mp4: bool,
+    /// Constant quality of the H.264 in an MP4, 1 to 51: lower is better and larger.
+    pub crf: u8,
 }
 
 impl Default for VideoExportConfig {
@@ -1090,6 +1092,7 @@ impl Default for VideoExportConfig {
         Self {
             formats: vec![VideoOutputFormat::Mp4],
             direct_mp4: false,
+            crf: 18,
         }
     }
 }
@@ -1308,6 +1311,7 @@ mod tests {
                 VideoOutputFormat::M2v,
             ],
             direct_mp4: true,
+            ..VideoExportConfig::default()
         };
         assert_eq!(
             video.output_formats(),

@@ -74,6 +74,7 @@ pub(crate) fn processing_pipeline_options() -> PipelineOptions {
                 video: VideoExportOptions {
                     formats: vec![VideoFormat::M2v],
                     direct_mp4: false,
+                    crf: 18,
                 },
                 audio: AudioExportOptions {
                     formats: vec![AudioFormat::Wav],

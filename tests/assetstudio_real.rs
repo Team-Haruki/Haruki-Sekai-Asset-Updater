@@ -60,6 +60,7 @@ fn run_real_assetstudio_export(bundle_path: String) {
             video: haruki_sekai_asset_updater::core::config::VideoExportConfig {
                 formats: vec![haruki_sekai_asset_updater::core::config::VideoOutputFormat::M2v],
                 direct_mp4: false,
+                ..Default::default()
             },
             audio: haruki_sekai_asset_updater::core::config::AudioExportConfig {
                 formats: vec![haruki_sekai_asset_updater::core::config::AudioOutputFormat::Wav],

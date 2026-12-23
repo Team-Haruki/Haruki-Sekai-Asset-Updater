@@ -48,6 +48,7 @@ pub async fn convert_usm_to_mp4_with_backend(
     mp4_file: &Path,
     ffmpeg_path: &str,
     backend: MediaBackend,
+    crf: u8,
     retry: &RetryConfig,
 ) -> Result<(), ExportPipelineError> {
     let pending = PendingFile::new(mp4_file);
@@ -56,8 +57,8 @@ pub async fn convert_usm_to_mp4_with_backend(
         backend,
         retry,
         "usm->mp4",
-        || media_ffi::convert_usm_to_mp4(usm_file, output),
-        || async { convert_usm_to_mp4_cli(usm_file, output, ffmpeg_path, retry).await },
+        || media_ffi::convert_usm_to_mp4(usm_file, output, crf),
+        || async { convert_usm_to_mp4_cli(usm_file, output, ffmpeg_path, crf, retry).await },
     )
     .await?;
     commit(pending, mp4_file)
@@ -67,6 +68,7 @@ async fn convert_usm_to_mp4_cli(
     usm_file: &Path,
     mp4_file: &Path,
     ffmpeg_path: &str,
+    crf: u8,
     retry: &RetryConfig,
 ) -> Result<(), ExportPipelineError> {
     retry_async(
@@ -80,6 +82,8 @@ async fn convert_usm_to_mp4_cli(
                     &usm_file.to_string_lossy(),
                     "-c:v",
                     "libx264",
+                    "-crf",
+                    &crf.to_string(),
                     "-c:a",
                     "aac",
                     "-b:a",
@@ -98,6 +102,7 @@ async fn convert_usm_to_mp4_cli(
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn convert_m2v_to_mp4_with_backend(
     m2v_file: &Path,
     mp4_file: &Path,
@@ -105,6 +110,7 @@ pub async fn convert_m2v_to_mp4_with_backend(
     ffmpeg_path: &str,
     backend: MediaBackend,
     frame_rate: Option<FrameRate>,
+    crf: u8,
     retry: &RetryConfig,
 ) -> Result<(), ExportPipelineError> {
     let pending = PendingFile::new(mp4_file);
@@ -113,8 +119,10 @@ pub async fn convert_m2v_to_mp4_with_backend(
         backend,
         retry,
         "m2v->mp4",
-        || media_ffi::convert_m2v_to_mp4(m2v_file, output, frame_rate),
-        || async { convert_m2v_to_mp4_cli(m2v_file, output, ffmpeg_path, frame_rate, retry).await },
+        || media_ffi::convert_m2v_to_mp4(m2v_file, output, frame_rate, crf),
+        || async {
+            convert_m2v_to_mp4_cli(m2v_file, output, ffmpeg_path, frame_rate, crf, retry).await
+        },
     )
     .await?;
     commit(pending, mp4_file)?;
@@ -133,6 +141,7 @@ pub async fn convert_m2v_bytes_to_mp4_with_backend(
     ffmpeg_path: &str,
     backend: MediaBackend,
     frame_rate: Option<FrameRate>,
+    crf: u8,
     retry: &RetryConfig,
 ) -> Result<(), ExportPipelineError> {
     let pending = PendingFile::new(mp4_file);
@@ -141,11 +150,11 @@ pub async fn convert_m2v_bytes_to_mp4_with_backend(
         backend,
         retry,
         "m2v-bytes->mp4",
-        || media_ffi::convert_m2v_bytes_to_mp4(m2v_bytes, output, frame_rate),
+        || media_ffi::convert_m2v_bytes_to_mp4(m2v_bytes, output, frame_rate, crf),
         || async {
             // `temp_path` removes the file on drop (success or error), no manual cleanup needed.
             let temp_path = write_cli_input_temp_file(".m2v", m2v_bytes)?;
-            convert_m2v_to_mp4_cli(&temp_path, output, ffmpeg_path, frame_rate, retry).await
+            convert_m2v_to_mp4_cli(&temp_path, output, ffmpeg_path, frame_rate, crf, retry).await
         },
     )
     .await?;
@@ -157,6 +166,7 @@ async fn convert_m2v_to_mp4_cli(
     mp4_file: &Path,
     ffmpeg_path: &str,
     frame_rate: Option<FrameRate>,
+    crf: u8,
     retry: &RetryConfig,
 ) -> Result<(), ExportPipelineError> {
     let mut args = Vec::new();
@@ -168,6 +178,8 @@ async fn convert_m2v_to_mp4_cli(
     args.push(m2v_file.to_string_lossy().to_string());
     args.push("-c:v".to_string());
     args.push("libx264".to_string());
+    args.push("-crf".to_string());
+    args.push(crf.to_string());
     if let Some(rate) = frame_rate {
         args.push("-r".to_string());
         args.push(rate.to_string());

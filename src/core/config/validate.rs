@@ -471,6 +471,13 @@ pub(super) fn validate_video_export_config(
             expected: "at least one of m2v or mp4".to_string(),
         });
     }
+    if !(1..=51).contains(&video.crf) {
+        return Err(ConfigError::InvalidValue {
+            field: format!("regions.{region_name}.export.video.crf"),
+            value: video.crf.to_string(),
+            expected: "an integer from 1 to 51".to_string(),
+        });
+    }
     Ok(())
 }
 
@@ -1016,10 +1023,15 @@ regions:
             "jp",
             &VideoExportConfig {
                 formats: vec![],
-                direct_mp4: false,
+                ..VideoExportConfig::default()
             }
         )
         .is_err());
+        for (crf, valid) in [(0, false), (1, true), (18, true), (51, true), (52, false)] {
+            let video: VideoExportConfig = yaml_serde::from_str(&format!("crf: {crf}")).unwrap();
+            let result = validate_video_export_config("jp", &video);
+            assert_eq!(result.is_ok(), valid, "{crf}");
+        }
         assert!(
             validate_audio_export_config("jp", &AudioExportConfig { formats: vec![] }).is_err()
         );

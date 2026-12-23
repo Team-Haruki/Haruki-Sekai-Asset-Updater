@@ -64,8 +64,6 @@ pub(crate) async fn process_usm_input_with_metrics(
 ) -> Result<UsmPostProcessOutput, ExportPipelineError> {
     let mut output = UsmPostProcessOutput::default();
     let output_name = usm_input.output_name()?;
-    let writes_mp4 = region.export.video.writes_mp4();
-    let writes_m2v = region.export.video.writes_m2v();
 
     if skip_invalid_usm_input(usm_input, &mut output)? {
         return Ok(output);
@@ -94,8 +92,7 @@ pub(crate) async fn process_usm_input_with_metrics(
         usm_input,
         export_path,
         &output_name,
-        writes_mp4,
-        writes_m2v,
+        region,
         ffmpeg_path,
         media_backend,
         frame_rate,
@@ -114,8 +111,7 @@ pub(crate) async fn process_usm_input_with_metrics(
             usm_input,
             export_path,
             &output_name,
-            writes_mp4,
-            writes_m2v,
+            region,
             ffmpeg_path,
             media_backend,
             frame_rate,
@@ -132,8 +128,7 @@ pub(crate) async fn process_usm_input_with_metrics(
         usm_input,
         export_path,
         &output_name,
-        writes_mp4,
-        writes_m2v,
+        region,
         ffmpeg_path,
         media_backend,
         frame_rate,
@@ -197,7 +192,15 @@ pub(in crate::export) async fn process_direct_usm_path(
     .await?;
     record_usm_video_encode_acquire(&mut output.phase_ms, &encode_slot);
     let phase_started = Instant::now();
-    convert_usm_to_mp4_with_backend(usm_file, &mp4, ffmpeg_path, media_backend, retry).await?;
+    convert_usm_to_mp4_with_backend(
+        usm_file,
+        &mp4,
+        ffmpeg_path,
+        media_backend,
+        region.export.video.crf,
+        retry,
+    )
+    .await?;
     drop(encode_slot.cpu_permit);
     drop(encode_slot.permit);
     add_elapsed_phase_ms(
@@ -227,8 +230,7 @@ pub(super) async fn process_video_only_usm(
     usm_input: &UsmProcessingInput,
     export_path: &Path,
     output_name: &str,
-    writes_mp4: bool,
-    writes_m2v: bool,
+    region: &RegionConfig,
     ffmpeg_path: &str,
     media_backend: MediaBackend,
     frame_rate: Option<FrameRate>,
@@ -237,7 +239,7 @@ pub(super) async fn process_video_only_usm(
     cpu_budget: usize,
     output: &mut UsmPostProcessOutput,
 ) -> Result<bool, ExportPipelineError> {
-    if !writes_mp4 || writes_m2v {
+    if !region.export.video.writes_mp4() || region.export.video.writes_m2v() {
         return Ok(false);
     }
     let phase_started = Instant::now();
@@ -260,6 +262,7 @@ pub(super) async fn process_video_only_usm(
         ffmpeg_path,
         media_backend,
         frame_rate,
+        region.export.video.crf,
         retry,
         video_encode_concurrency,
         cpu_budget,
@@ -276,8 +279,7 @@ pub(super) async fn process_memory_usm(
     usm_input: &UsmProcessingInput,
     export_path: &Path,
     output_name: &str,
-    writes_mp4: bool,
-    writes_m2v: bool,
+    region: &RegionConfig,
     ffmpeg_path: &str,
     media_backend: MediaBackend,
     frame_rate: Option<FrameRate>,
@@ -286,6 +288,8 @@ pub(super) async fn process_memory_usm(
     cpu_budget: usize,
     output: &mut UsmPostProcessOutput,
 ) -> Result<(), ExportPipelineError> {
+    let writes_mp4 = region.export.video.writes_mp4();
+    let writes_m2v = region.export.video.writes_m2v();
     let phase_started = Instant::now();
     let mut streams = export_usm_input_to_memory(usm_input, true)?;
     let mut generated = write_usm_streams(export_path, &streams)?;
@@ -310,6 +314,7 @@ pub(super) async fn process_memory_usm(
             ffmpeg_path,
             media_backend,
             frame_rate,
+            region.export.video.crf,
             retry,
             video_encode_concurrency,
             cpu_budget,
@@ -334,8 +339,7 @@ pub(super) async fn process_path_usm(
     usm_input: &UsmProcessingInput,
     export_path: &Path,
     output_name: &str,
-    writes_mp4: bool,
-    writes_m2v: bool,
+    region: &RegionConfig,
     ffmpeg_path: &str,
     media_backend: MediaBackend,
     frame_rate: Option<FrameRate>,
@@ -344,6 +348,8 @@ pub(super) async fn process_path_usm(
     cpu_budget: usize,
     output: &mut UsmPostProcessOutput,
 ) -> Result<(), ExportPipelineError> {
+    let writes_mp4 = region.export.video.writes_mp4();
+    let writes_m2v = region.export.video.writes_m2v();
     let usm_file = usm_input
         .path()
         .expect("non-memory USM processing requires a path");
@@ -368,6 +374,7 @@ pub(super) async fn process_path_usm(
                 ffmpeg_path,
                 media_backend,
                 frame_rate,
+                region.export.video.crf,
                 retry,
                 video_encode_concurrency,
                 cpu_budget,
@@ -398,6 +405,7 @@ pub(in crate::export) async fn convert_usm_m2v_bytes(
     ffmpeg_path: &str,
     media_backend: MediaBackend,
     frame_rate: Option<FrameRate>,
+    crf: u8,
     retry: &RetryConfig,
     video_encode_concurrency: usize,
     cpu_budget: usize,
@@ -417,6 +425,7 @@ pub(in crate::export) async fn convert_usm_m2v_bytes(
         ffmpeg_path,
         media_backend,
         frame_rate,
+        crf,
         retry,
     )
     .await?;
@@ -434,6 +443,7 @@ pub(in crate::export) async fn convert_usm_m2v_path(
     ffmpeg_path: &str,
     media_backend: MediaBackend,
     frame_rate: Option<FrameRate>,
+    crf: u8,
     retry: &RetryConfig,
     video_encode_concurrency: usize,
     cpu_budget: usize,
@@ -454,6 +464,7 @@ pub(in crate::export) async fn convert_usm_m2v_path(
         ffmpeg_path,
         media_backend,
         frame_rate,
+        crf,
         retry,
     )
     .await?;
