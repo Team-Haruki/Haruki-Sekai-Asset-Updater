@@ -225,6 +225,8 @@ pub(super) struct NativeSemanticExportPathState {
     pub(super) registry: NativeSemanticExportPathRegistry,
     /// Decided once per bundle, before the first read: see `plan_native_texture_naming`.
     pub(super) texture_naming: super::paths::NativeTextureNamingPlan,
+    /// Decided with it: see `plan_container_named_mono_behaviours`.
+    pub(super) container_named: std::collections::HashSet<usize>,
     pub(super) written_files: Vec<PathBuf>,
     pub(super) acb_sources: Vec<NativeInMemoryMediaSource>,
     pub(super) image_encode: NativeImageEncodeTelemetry,
