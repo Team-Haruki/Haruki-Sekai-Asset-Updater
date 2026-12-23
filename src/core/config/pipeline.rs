@@ -135,6 +135,7 @@ fn map_png_compression(value: ImagePngCompression) -> PngCompression {
         ImagePngCompression::Fast => PngCompression::Fast,
         ImagePngCompression::Default => PngCompression::Default,
         ImagePngCompression::Best => PngCompression::Best,
+        ImagePngCompression::Oxipng => PngCompression::Oxipng,
     }
 }
 
@@ -203,13 +204,14 @@ fn map_audio_format(value: AudioOutputFormat) -> AudioFormat {
 #[cfg(test)]
 mod tests {
     use super::pipeline_options;
-    use crate::core::config::{AppConfig, ImageOutputFormat, RegionConfig};
-    use sekai_asset_pipeline::{ImageFormat, WebpEncoding};
+    use crate::core::config::{AppConfig, ImageOutputFormat, ImagePngCompression, RegionConfig};
+    use sekai_asset_pipeline::{ImageFormat, PngCompression, WebpEncoding};
 
     #[test]
     fn projection_keeps_only_effective_pipeline_values() {
         let mut app_config = AppConfig::default();
         app_config.backends.asset_studio.read_batch_size = 17;
+        app_config.backends.image.png_compression = ImagePngCompression::Oxipng;
         let mut region = RegionConfig::default();
         region.runtime.unity_version = "2022.3.21f1".to_string();
         region.export.images.formats = vec![ImageOutputFormat::Webp, ImageOutputFormat::Webp];
@@ -217,6 +219,8 @@ mod tests {
         let options = pipeline_options(&app_config, &region);
 
         assert_eq!(options.backends.asset_studio.read_batch_size, 17);
+        let png_compression = options.backends.image.png_compression;
+        assert_eq!(png_compression, PngCompression::Oxipng);
         assert_eq!(options.region.runtime.unity_version, "2022.3.21f1");
         assert_eq!(
             options.region.export.images.output_formats(),

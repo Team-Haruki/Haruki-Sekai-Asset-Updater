@@ -9,9 +9,8 @@ use crate::{
 
 use super::super::images::{
     convert_image_to_png, convert_native_surrogate_images_to_png, decode_image_payload_bytes,
-    encode_dynamic_image, encode_native_rgba_ir, handle_png_conversion,
-    parse_native_rgba_ir_payload, png_compression_type, write_dynamic_image_to_image_file,
-    write_encoded_image,
+    encode_dynamic_image, encode_native_rgba_ir, encode_png, handle_png_conversion,
+    parse_native_rgba_ir_payload, write_dynamic_image_to_image_file, write_encoded_image,
 };
 use super::super::types::{
     DecodedRgbaSurface, UNITY_ENGINE_DEFAULT_IMAGE_FORMAT, UNITY_ENGINE_FAST_IMAGE_FORMAT,
@@ -328,14 +327,6 @@ fn image_codecs_cover_all_formats_compressions_and_native_row_layouts() {
         assert!(!std::fs::read(output).unwrap().is_empty());
     }
 
-    for compression in [
-        crate::PngCompression::Fast,
-        crate::PngCompression::Default,
-        crate::PngCompression::Best,
-    ] {
-        let _ = png_compression_type(compression);
-    }
-
     let rgba = unity_rs_core::texture::RgbaImage {
         width: 2,
         height: 2,
@@ -435,4 +426,56 @@ fn image_conversion_reports_invalid_inputs_and_handles_empty_work() {
         .unwrap();
     assert!(png.exists());
     assert_eq!(generated, vec![dir.path().join("keep.jpg")]);
+}
+
+#[test]
+fn every_png_compression_keeps_the_pixels_and_the_channels() {
+    let image = image::RgbaImage::from_fn(96, 64, |x, y| {
+        let shade = (x * 2 + y) as u8;
+        image::Rgba([shade, shade / 2, (x ^ y) as u8, 255])
+    });
+    let encode = |compression| encode_png(image.as_raw(), 96, 64, compression).unwrap();
+    let fast = encode(crate::PngCompression::Fast);
+    for compression in [
+        crate::PngCompression::Default,
+        crate::PngCompression::Best,
+        crate::PngCompression::Oxipng,
+    ] {
+        let encoded = encode(compression);
+        assert!(encoded.len() < fast.len(), "{compression:?}");
+        let decoded = image::load_from_memory(&encoded).unwrap();
+        // An opaque image would do with three.
+        assert_eq!(decoded.color(), image::ColorType::Rgba8, "{compression:?}");
+        assert_eq!(decoded.as_rgba8().unwrap(), &image, "{compression:?}");
+        assert_eq!(encode(compression), encoded, "{compression:?}");
+    }
+    assert!(encode_png(&[0; 3], 1, 1, crate::PngCompression::Oxipng).is_err());
+}
+
+#[test]
+fn oxipng_keeps_the_colour_of_transparent_pixels() {
+    let image = image::RgbaImage::from_fn(32, 32, |x, y| {
+        image::Rgba([x as u8 * 7, y as u8 * 5, 90, if x < y { 0 } else { 200 }])
+    });
+    let encoded = encode_png(image.as_raw(), 32, 32, crate::PngCompression::Oxipng).unwrap();
+    let decoded = image::load_from_memory(&encoded).unwrap();
+    assert_eq!(decoded.as_rgba8().unwrap(), &image);
+}
+
+#[test]
+fn an_image_without_pixels_is_an_error_with_its_path() {
+    let dir = tempdir().unwrap();
+    let output = dir.path().join("empty.png");
+    let image = image::DynamicImage::new_rgba8(0, 0);
+    for compression in [crate::PngCompression::Fast, crate::PngCompression::Oxipng] {
+        let options = ImageBackendConfig {
+            png_compression: compression,
+            ..Default::default()
+        };
+        let error =
+            write_dynamic_image_to_image_file(&image, &output, ImageOutputFormat::Png, &options)
+                .unwrap_err();
+        assert!(error.to_string().contains("empty.png"), "{error}");
+        assert!(!output.exists());
+    }
 }

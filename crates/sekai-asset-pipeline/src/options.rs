@@ -84,6 +84,8 @@ pub enum PngCompression {
     Fast,
     Default,
     Best,
+    /// Tries several row filters per image. The slowest and the smallest.
+    Oxipng,
 }
 
 #[derive(Debug, Clone)]

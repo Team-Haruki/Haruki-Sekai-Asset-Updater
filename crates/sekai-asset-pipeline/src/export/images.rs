@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use image::codecs::jpeg::JpegEncoder;
 use image::codecs::png::{CompressionType, FilterType, PngEncoder};
 use image::codecs::webp::WebPEncoder;
-use image::error::{EncodingError, ImageFormatHint};
+use image::error::{EncodingError, ImageFormatHint, ParameterError, ParameterErrorKind};
 use image::{ExtendedColorType, ImageEncoder, ImageError, ImageReader};
 
 use crate::{
@@ -174,12 +174,8 @@ pub(super) fn encode_dynamic_image(
                 &converted
             };
             let (width, height) = rgba.dimensions();
-            PngEncoder::new_with_quality(
-                &mut buffer,
-                png_compression_type(image_backend.png_compression),
-                FilterType::Adaptive,
-            )
-            .write_image(rgba.as_raw(), width, height, ExtendedColorType::Rgba8)
+            encode_png(rgba.as_raw(), width, height, image_backend.png_compression)
+                .map(|encoded| buffer = encoded)
         }
         ImageOutputFormat::Jpg => {
             let converted;
@@ -227,17 +223,13 @@ pub(super) fn encode_native_rgba_ir(
     let rgba = native_rgba_ir_contiguous_pixels(raw_rgba);
     let mut buffer = Vec::new();
     match format {
-        ImageOutputFormat::Png => PngEncoder::new_with_quality(
-            &mut buffer,
-            png_compression_type(image_backend.png_compression),
-            FilterType::Adaptive,
-        )
-        .write_image(
+        ImageOutputFormat::Png => encode_png(
             rgba.as_ref(),
             raw_rgba.width,
             raw_rgba.height,
-            ExtendedColorType::Rgba8,
-        ),
+            image_backend.png_compression,
+        )
+        .map(|encoded| buffer = encoded),
         ImageOutputFormat::Jpg => {
             let pixel_count = usize::try_from(raw_rgba.width)
                 .unwrap_or(usize::MAX)
@@ -326,16 +318,11 @@ pub(super) fn write_dynamic_image_to_png_file(
 ) -> Result<(), ExportPipelineError> {
     let rgba = image.to_rgba8();
     let (width, height) = rgba.dimensions();
-    let mut encoded = Vec::new();
-    PngEncoder::new_with_quality(
-        &mut encoded,
-        png_compression_type(compression),
-        FilterType::Adaptive,
-    )
-    .write_image(rgba.as_raw(), width, height, ExtendedColorType::Rgba8)
-    .map_err(|source| ExportPipelineError::Image {
-        path: png_file.to_path_buf(),
-        source,
+    let encoded = encode_png(rgba.as_raw(), width, height, compression).map_err(|source| {
+        ExportPipelineError::Image {
+            path: png_file.to_path_buf(),
+            source,
+        }
     })?;
     write_encoded_image(png_file, &encoded)
 }
@@ -357,12 +344,53 @@ pub(super) fn write_dynamic_image_to_jpeg_file(
     write_encoded_image(jpeg_file, &encoded)
 }
 
-pub(super) fn png_compression_type(compression: ImagePngCompression) -> CompressionType {
-    match compression {
+/// Encodes RGBA pixels. The same pixels always give the same bytes: regions
+/// share files that are equal.
+pub fn encode_png(
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+    compression: ImagePngCompression,
+) -> Result<Vec<u8>, ImageError> {
+    let compression = match compression {
         ImagePngCompression::Fast => CompressionType::Fast,
         ImagePngCompression::Default => CompressionType::Default,
         ImagePngCompression::Best => CompressionType::Best,
+        ImagePngCompression::Oxipng => return encode_png_with_oxipng(rgba, width, height),
+    };
+    let mut encoded = Vec::new();
+    PngEncoder::new_with_quality(&mut encoded, compression, FilterType::Adaptive).write_image(
+        rgba,
+        width,
+        height,
+        ExtendedColorType::Rgba8,
+    )?;
+    Ok(encoded)
+}
+
+fn encode_png_with_oxipng(rgba: &[u8], width: u32, height: u32) -> Result<Vec<u8>, ImageError> {
+    // It would write a file that no reader accepts.
+    if width == 0 || height == 0 {
+        let kind = ParameterErrorKind::DimensionMismatch;
+        return Err(ImageError::Parameter(ParameterError::from_kind(kind)));
     }
+    let options = oxipng::Options {
+        // Readers get the four channels that every other setting gives them.
+        bit_depth_reduction: false,
+        color_type_reduction: false,
+        palette_reduction: false,
+        grayscale_reduction: false,
+        ..oxipng::Options::from_preset(2)
+    };
+    let (color, depth) = (oxipng::ColorType::RGBA, oxipng::BitDepth::Eight);
+    oxipng::RawImage::new(width, height, color, depth, rgba.to_vec())
+        .and_then(|image| image.create_optimized_png(&options))
+        .map_err(|error| {
+            ImageError::Encoding(EncodingError::new(
+                ImageFormatHint::Exact(image::ImageFormat::Png),
+                error,
+            ))
+        })
 }
 
 // The decoded-RGBA interchange form and the decoders that read it. These sat

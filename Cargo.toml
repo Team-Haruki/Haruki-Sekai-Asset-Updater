@@ -1,6 +1,6 @@
 [package]
 name = "haruki-sekai-asset-updater"
-version = "7.14.0"
+version = "7.15.0"
 edition = "2021"
 description = "Rust service for Haruki Sekai Asset Updater"
 license = "MIT"

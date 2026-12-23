@@ -20,6 +20,7 @@ mod unity;
 use self::limits::configure_cpu_budget_throttle;
 use self::unity::run_unity_rs_object_export;
 
+pub use self::images::encode_png;
 pub use self::media_postprocess::{post_process_exported_files, scoped_upload_files};
 pub use self::tasks::scan_all_files;
 pub use self::types::{
