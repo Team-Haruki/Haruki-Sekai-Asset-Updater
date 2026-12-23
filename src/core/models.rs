@@ -19,8 +19,9 @@ pub enum AssetUpdateMode {
     #[default]
     Update,
     PrefetchRawBundles,
-    /// Shares what the region has exported with the regions of its
-    /// `export.share_with`, and downloads nothing.
+    /// Links the region's exports to files with the same content, its own and
+    /// those of its `export.share_with`, and downloads nothing. The other
+    /// regions' files stay as they are.
     ShareFiles,
 }
 

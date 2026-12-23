@@ -61,7 +61,7 @@ pub use options::{
     RegionExportOptions, RegionRuntimeOptions, ResourceOptions, RetryOptions, UsmExportOptions,
     VideoExportOptions, VideoFormat, WebpEncoding,
 };
-pub use output::{files_are_identical, write_output_file, PendingFile};
+pub use output::{files_are_identical, hash_file, write_output_file, PendingFile};
 pub use path::{raw_bundle_output_path, validate_relative_bundle_path};
 pub use process::process_bundle;
 pub use provider::{ProviderKind, ResolvedRelease};

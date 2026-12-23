@@ -271,10 +271,17 @@ Each region's directory stays complete, so readers need not know what is shared.
 regions must be on one filesystem, and a copy of the directories needs hard links
 preserved (`rsync -H`) to stay small.
 
-A job with `mode: "share_files"` does the same for everything the region exported
-before, and downloads nothing. It reads every file that has a counterpart, so expect
-it to take as long as reading both. Its events report how much was linked. Run it once
-per region after setting `share_with`, one region at a time.
+Name all the other regions in each region's `share_with`. Then it does not matter
+which one exports a file first.
+
+A job with `mode: "share_files"` goes through everything the region has exported, and
+downloads nothing. It finds the same content under any name, not only the same one:
+the texture that five bundles bring along, the voice line that is in two of them. That
+also works for a region without `share_with`, among its own files. The job reads every
+file that is as long as another, and its events report how much was linked and freed.
+A file that several regions have frees its space when the last of them has shared, so
+run it for each region, one after another: once after setting `share_with`, and then
+from time to time, for what the exports since have brought.
 
 Exported files are replaced, never written into, and one that comes out the same is
 left alone. That is what keeps a region's new export from changing the others. A
