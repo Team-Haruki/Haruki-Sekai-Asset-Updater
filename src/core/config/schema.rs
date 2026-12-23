@@ -921,6 +921,9 @@ pub struct RegionExportConfig {
     pub by_category: bool,
     #[serde(default = "default_asset_studio_export_types")]
     pub asset_studio_types: Vec<String>,
+    /// Regions, in order of preference, whose exported files this one
+    /// hard-links instead of keeping its own where the bytes are the same.
+    pub share_with: Vec<String>,
     pub raw_bundles: Option<RawBundleExportConfig>,
     pub usm: UsmExportConfig,
     pub acb: AcbExportConfig,
@@ -935,6 +938,7 @@ impl Default for RegionExportConfig {
         Self {
             by_category: false,
             asset_studio_types: default_asset_studio_export_types(),
+            share_with: Vec::new(),
             raw_bundles: None,
             usm: UsmExportConfig::default(),
             acb: AcbExportConfig::default(),

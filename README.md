@@ -251,6 +251,38 @@ With a cache directory configured, `mode: "prefetch_raw_bundles"` prefetches
 every StartApp/OnDemand bundle selected by the region filters into that cache.
 Without one it runs the raw bundle export below and nothing else.
 
+### One copy of the files regions have in common
+
+Most of what the regions export is the same to the last byte: cards without text,
+songs, voices, videos. With
+
+```yaml
+regions:
+  tw:
+    export:
+      share_with: ["jp", "en"]
+```
+
+every file that tw exports is compared with the same file of jp, then en, and becomes
+a hard link to the first one with the same bytes. A localized file differs and stays a
+file of its own. It is also found when the other region delivers it in another of the
+directories `startapp`, `ondemand`, `additionalvoice` and `tutorial`. Each region's
+directory stays complete, so readers need not know what is shared. The regions must be
+on one filesystem, and a copy of the directories needs hard links preserved
+(`rsync -H`) to stay small.
+
+A job with `mode: "share_files"` does the same for everything the region exported
+before, and downloads nothing. It reads every file that has a counterpart, so expect
+it to take as long as reading both. Its events report how much was linked. Run it once
+per region after setting `share_with`, one region at a time.
+
+Exported files are replaced, never written into, and one that comes out the same is
+left alone. That is what keeps a region's new export from changing the others. A
+release before 7.12.0 writes into the existing file, and so must not export into
+directories that share files. Copy each region's directory without `-H` first, or
+download again into an empty one. The same goes for any other program that changes
+files there in place.
+
 ### Raw bundle export
 
 `regions.<region>.export.raw_bundles` writes original bundles, deobfuscated but

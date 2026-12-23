@@ -14,6 +14,7 @@ use super::model::{
     AssetExecutionContext, BundleWorkOutput, DownloadTask, NativeBundlePostProcessJob,
 };
 use super::progress::ExecutionProgressUpdate;
+use super::shared_files::SharedFiles;
 use crate::core::config::{
     pipeline_options, AppConfig, AssetHttpVersion, GamePlatform, RegionConfig, RegionProviderConfig,
 };
@@ -838,6 +839,23 @@ impl AssetExecutionContext {
                     .min(u128::from(u64::MAX)) as u64,
             );
         }
+        if let Some(shared) = SharedFiles::of(app_config, region_name, region) {
+            let share_started = Instant::now();
+            let files = scoped_upload_files(
+                &job.payload_export.native_written_files,
+                &post_process_summary.generated_files,
+            );
+            tokio::task::spawn_blocking(move || shared.share_all(&files))
+                .await
+                .map_err(|source| AssetExecutionError::BlockingTask(source.to_string()))?;
+            phase_ms.insert(
+                "post_process.share".to_string(),
+                share_started
+                    .elapsed()
+                    .as_millis()
+                    .min(u128::from(u64::MAX)) as u64,
+            );
+        }
         phase_ms.insert(
             "post_process.queue_wait".to_string(),
             queue_wait_ms.min(u128::from(u64::MAX)) as u64,
@@ -1231,6 +1249,61 @@ mod tests {
         );
         assert!(temp.path().join("exports").exists());
         server.abort();
+    }
+
+    /// Two regions keep one copy of a file that is the same in both, until one
+    /// of them exports it anew.
+    #[tokio::test]
+    async fn an_exported_file_is_shared_until_a_region_changes_it() {
+        use std::os::unix::fs::MetadataExt;
+
+        let temp = tempdir().unwrap();
+        let export = async |region: &str, run: &str, text: &[u8]| {
+            let bundle = text_asset_unity_fs_bundle("hello", text);
+            let (addr, server, _info) = serve(vec![("start/text", bundle)]);
+            let (mut config, mut request) = execution_config(addr, temp.path());
+            let jp = config.regions["jp"].clone();
+            let mut tw = jp.clone();
+            let path = |name: String| Some(temp.path().join(name).to_string_lossy().into_owned());
+            tw.paths.asset_save_dir = path("tw".to_string());
+            tw.export.share_with = vec!["jp".to_string()];
+            config.regions.insert("tw".to_string(), tw);
+            let region_config = config.regions.get_mut(region).unwrap();
+            region_config.paths.downloaded_asset_record_file = path(format!("{region}{run}.json"));
+            request.region = region.to_string();
+            let prepared = prepare_asset_run(&config, &request).unwrap();
+            let executor = AssetExecutionContext::new(&config, &prepared, &request).unwrap();
+            let summary = executor.execute(&config, None, None).await.unwrap();
+            assert_eq!(summary.completed_downloads, 1);
+            server.abort();
+        };
+        let exported = |region: &str| {
+            let dir = temp.path().join(region);
+            let files = sekai_asset_pipeline::scan_all_files(&dir).unwrap();
+            let mut files = files.into_iter().filter(|path| {
+                !path
+                    .file_name()
+                    .unwrap()
+                    .as_encoded_bytes()
+                    .starts_with(b".")
+            });
+            let file = files.next().unwrap();
+            assert!(files.next().is_none());
+            let inode = std::fs::metadata(&file).unwrap().ino();
+            (std::fs::read(&file).unwrap(), inode)
+        };
+
+        export("jp", "1", b"the same text").await;
+        export("tw", "1", b"the same text").await;
+        let shared = exported("exports");
+        assert_eq!(shared.0, b"the same text");
+        assert_eq!(exported("tw"), shared);
+        export("jp", "2", b"the same text").await;
+        assert_eq!(exported("exports"), shared, "nothing new keeps the link");
+
+        export("jp", "3", b"another text").await;
+        assert_eq!(exported("exports").0, b"another text");
+        assert_eq!(exported("tw"), shared, "the other region keeps its file");
     }
 
     /// The raw export reaches bundles the region's filters leave out, keeps

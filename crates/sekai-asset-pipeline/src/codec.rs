@@ -5,7 +5,8 @@ use std::path::{Path, PathBuf};
 use cridecoder::{extract_acb_from_file, extract_usm_file, HcaDecoder};
 use serde::Serialize;
 
-use crate::CodecError;
+use crate::output::move_into_place;
+use crate::{CodecError, PendingFile};
 
 // Version intentionally omitted; see Cargo.lock for the pinned cridecoder version.
 pub const CODEC_BACKEND: &str = "crates.io:cridecoder";
@@ -42,9 +43,25 @@ pub fn export_acb_unique_to_memory<R: Read + Seek>(
 }
 
 pub fn export_usm(input: &Path, output_dir: &Path) -> Result<Vec<PathBuf>, CodecError> {
-    let outputs = extract_usm_file(input, output_dir, None, false)
+    // Extracted beside the output files, which are only ever replaced.
+    let io_error = |path: &Path| {
+        let path = path.to_path_buf();
+        move |source| CodecError::Io { path, source }
+    };
+    std::fs::create_dir_all(output_dir).map_err(io_error(output_dir))?;
+    let extracted = tempfile::Builder::new()
+        .prefix(".tmp-usm-")
+        .tempdir_in(output_dir)
+        .map_err(io_error(output_dir))?;
+    let outputs = extract_usm_file(input, extracted.path(), None, false)
         .map_err(|error| CodecError::Usm(error.to_string()))?;
-    normalize_usm_output_names(input, outputs)
+    let outputs = normalize_usm_output_names(input, outputs)?;
+    let into_place = |file: PathBuf| {
+        let target = output_dir.join(file.file_name().unwrap_or_default());
+        move_into_place(&file, &target).map_err(io_error(&target))?;
+        Ok(target)
+    };
+    outputs.into_iter().map(into_place).collect()
 }
 
 pub fn export_usm_to_memory(
@@ -96,27 +113,28 @@ pub fn decode_hca_to_wav(input: &Path, output: &Path) -> Result<(), CodecError> 
 
     let mut decoder =
         HcaDecoder::from_file(input_path).map_err(|error| CodecError::Hca(error.to_string()))?;
-    let file = File::create(output).map_err(|source| CodecError::Io {
+    write_wav(&mut decoder, output)
+}
+
+fn write_wav<R: Read + Seek>(decoder: &mut HcaDecoder<R>, output: &Path) -> Result<(), CodecError> {
+    let io_error = |source| CodecError::Io {
         path: output.to_path_buf(),
         source,
-    })?;
-    let mut file = BufWriter::new(file);
+    };
+    let pending = PendingFile::new(output);
+    let mut file = BufWriter::new(File::create(pending.path()).map_err(io_error)?);
     decoder
         .decode_to_wav(&mut file)
-        .map_err(|error| CodecError::Hca(error.to_string()))
+        .map_err(|error| CodecError::Hca(error.to_string()))?;
+    file.into_inner()
+        .map_err(|error| io_error(error.into_error()))?;
+    pending.commit().map_err(io_error)
 }
 
 pub fn decode_hca_bytes_to_wav(input: &[u8], output: &Path) -> Result<(), CodecError> {
     let mut decoder = HcaDecoder::from_reader(Cursor::new(input))
         .map_err(|error| CodecError::Hca(error.to_string()))?;
-    let file = File::create(output).map_err(|source| CodecError::Io {
-        path: output.to_path_buf(),
-        source,
-    })?;
-    let mut file = BufWriter::new(file);
-    decoder
-        .decode_to_wav(&mut file)
-        .map_err(|error| CodecError::Hca(error.to_string()))
+    write_wav(&mut decoder, output)
 }
 
 pub fn decode_hca_bytes_to_wav_bytes(input: &[u8]) -> Result<Vec<u8>, CodecError> {

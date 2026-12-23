@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use crate::{remove_file_if_exists, ExportPipelineError};
+use crate::{remove_file_if_exists, ExportPipelineError, PendingFile};
 
 pub(super) fn run_path_tasks<F>(
     paths: Vec<PathBuf>,
@@ -325,8 +325,9 @@ pub(super) fn merge_usm_inputs(
         .and_then(|name| name.to_str())
         .unwrap_or("merged");
     let merged_file = dir.join(format!("{dir_name}.usm"));
+    let pending = PendingFile::new(&merged_file);
     let mut target =
-        std::fs::File::create(&merged_file).map_err(|source| ExportPipelineError::Io {
+        std::fs::File::create(pending.path()).map_err(|source| ExportPipelineError::Io {
             path: merged_file.clone(),
             source,
         })?;
@@ -366,6 +367,11 @@ pub(super) fn merge_usm_inputs(
             }
         }
     }
+    drop(target);
+    pending.commit().map_err(|source| ExportPipelineError::Io {
+        path: merged_file.clone(),
+        source,
+    })?;
 
     Ok(merged_file)
 }

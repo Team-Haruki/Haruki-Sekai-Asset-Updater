@@ -191,6 +191,9 @@ regions:
         direct_mp4: true
       audio:
         formats: ["mp3"] # wav | flac | mp3
+      # Hard-link files that are the same in one of these regions instead of storing them again; in order of
+      # preference, on the same filesystem. Read "One copy of the files regions have in common" in the README first.
+      # share_with: ["en"]
       # Writes the selected bundles deobfuscated but otherwise untouched, as <output_dir>/<bundle path>.bundle.
       # What they depend on is always added, `filters` do not apply, and an unchanged bundle is not fetched
       # again. The patterns below cover what the 3D players request. Sizes are for jp 7.2.0; keep the groups you need.

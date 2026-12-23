@@ -134,6 +134,9 @@ pub(crate) fn replace_file(
         SEQUENCE.fetch_add(1, Ordering::Relaxed)
     ));
     let temporary = path.with_file_name(name);
+    // One left by a run that was killed can be a link to a published file, and
+    // must not be written into.
+    let _ = std::fs::remove_file(&temporary);
     let result = write(&temporary).and_then(|()| std::fs::rename(&temporary, path));
     // Also after a success: renaming one link onto another of the same file
     // leaves both names in place.

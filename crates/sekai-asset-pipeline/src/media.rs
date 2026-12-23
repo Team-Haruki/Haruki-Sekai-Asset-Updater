@@ -4,7 +4,7 @@ use std::path::Path;
 use tokio::process::Command;
 
 use crate::{
-    remove_file_if_exists, retry_async, retry_sync, ExportPipelineError, MediaBackend,
+    remove_file_if_exists, retry_async, retry_sync, ExportPipelineError, MediaBackend, PendingFile,
     RetryOptions as RetryConfig,
 };
 
@@ -33,6 +33,16 @@ impl Display for FrameRate {
     }
 }
 
+/// Puts a converted file into place.
+fn commit(converted: PendingFile, target: &Path) -> Result<(), ExportPipelineError> {
+    converted
+        .commit()
+        .map_err(|source| ExportPipelineError::Io {
+            path: target.to_path_buf(),
+            source,
+        })
+}
+
 pub async fn convert_usm_to_mp4_with_backend(
     usm_file: &Path,
     mp4_file: &Path,
@@ -40,14 +50,17 @@ pub async fn convert_usm_to_mp4_with_backend(
     backend: MediaBackend,
     retry: &RetryConfig,
 ) -> Result<(), ExportPipelineError> {
+    let pending = PendingFile::new(mp4_file);
+    let output = pending.path();
     run_media_backend(
         backend,
         retry,
         "usm->mp4",
-        || media_ffi::convert_usm_to_mp4(usm_file, mp4_file),
-        || async { convert_usm_to_mp4_cli(usm_file, mp4_file, ffmpeg_path, retry).await },
+        || media_ffi::convert_usm_to_mp4(usm_file, output),
+        || async { convert_usm_to_mp4_cli(usm_file, output, ffmpeg_path, retry).await },
     )
-    .await
+    .await?;
+    commit(pending, mp4_file)
 }
 
 async fn convert_usm_to_mp4_cli(
@@ -94,24 +107,17 @@ pub async fn convert_m2v_to_mp4_with_backend(
     frame_rate: Option<FrameRate>,
     retry: &RetryConfig,
 ) -> Result<(), ExportPipelineError> {
+    let pending = PendingFile::new(mp4_file);
+    let output = pending.path();
     run_media_backend(
         backend,
         retry,
         "m2v->mp4",
-        || media_ffi::convert_m2v_to_mp4(m2v_file, mp4_file, frame_rate),
-        || async {
-            convert_m2v_to_mp4_cli(
-                m2v_file,
-                mp4_file,
-                delete_original,
-                ffmpeg_path,
-                frame_rate,
-                retry,
-            )
-            .await
-        },
+        || media_ffi::convert_m2v_to_mp4(m2v_file, output, frame_rate),
+        || async { convert_m2v_to_mp4_cli(m2v_file, output, ffmpeg_path, frame_rate, retry).await },
     )
     .await?;
+    commit(pending, mp4_file)?;
     if delete_original {
         remove_file_if_exists(m2v_file).map_err(|source| ExportPipelineError::Io {
             path: m2v_file.to_path_buf(),
@@ -129,25 +135,26 @@ pub async fn convert_m2v_bytes_to_mp4_with_backend(
     frame_rate: Option<FrameRate>,
     retry: &RetryConfig,
 ) -> Result<(), ExportPipelineError> {
+    let pending = PendingFile::new(mp4_file);
+    let output = pending.path();
     run_media_backend(
         backend,
         retry,
         "m2v-bytes->mp4",
-        || media_ffi::convert_m2v_bytes_to_mp4(m2v_bytes, mp4_file, frame_rate),
+        || media_ffi::convert_m2v_bytes_to_mp4(m2v_bytes, output, frame_rate),
         || async {
             // `temp_path` removes the file on drop (success or error), no manual cleanup needed.
             let temp_path = write_cli_input_temp_file(".m2v", m2v_bytes)?;
-            convert_m2v_to_mp4_cli(&temp_path, mp4_file, false, ffmpeg_path, frame_rate, retry)
-                .await
+            convert_m2v_to_mp4_cli(&temp_path, output, ffmpeg_path, frame_rate, retry).await
         },
     )
-    .await
+    .await?;
+    commit(pending, mp4_file)
 }
 
 async fn convert_m2v_to_mp4_cli(
     m2v_file: &Path,
     mp4_file: &Path,
-    delete_original: bool,
     ffmpeg_path: &str,
     frame_rate: Option<FrameRate>,
     retry: &RetryConfig,
@@ -177,14 +184,7 @@ async fn convert_m2v_to_mp4_cli(
         },
         is_retryable_command_error,
     )
-    .await?;
-    if delete_original {
-        remove_file_if_exists(m2v_file).map_err(|source| ExportPipelineError::Io {
-            path: m2v_file.to_path_buf(),
-            source,
-        })?;
-    }
-    Ok(())
+    .await
 }
 
 pub fn convert_wav_to_mp3_with_backend(
@@ -194,13 +194,16 @@ pub fn convert_wav_to_mp3_with_backend(
     backend: MediaBackend,
     retry: &RetryConfig,
 ) -> Result<(), ExportPipelineError> {
+    let pending = PendingFile::new(mp3_file);
+    let output = pending.path();
     run_media_backend_sync(
         backend,
         retry,
         "wav->mp3",
-        || media_ffi::convert_wav_to_mp3(wav_file, mp3_file),
-        || convert_wav_to_mp3_cli(wav_file, mp3_file, ffmpeg_path, retry),
-    )
+        || media_ffi::convert_wav_to_mp3(wav_file, output),
+        || convert_wav_to_mp3_cli(wav_file, output, ffmpeg_path, retry),
+    )?;
+    commit(pending, mp3_file)
 }
 
 pub fn convert_wav_bytes_to_mp3_with_backend(
@@ -210,13 +213,16 @@ pub fn convert_wav_bytes_to_mp3_with_backend(
     backend: MediaBackend,
     retry: &RetryConfig,
 ) -> Result<(), ExportPipelineError> {
+    let pending = PendingFile::new(mp3_file);
+    let output = pending.path();
     run_media_backend_sync(
         backend,
         retry,
         "wav-bytes->mp3",
-        || media_ffi::convert_wav_bytes_to_mp3(wav_bytes, mp3_file),
-        || convert_wav_bytes_to_mp3_cli(wav_bytes, mp3_file, ffmpeg_path, retry),
-    )
+        || media_ffi::convert_wav_bytes_to_mp3(wav_bytes, output),
+        || convert_wav_bytes_to_mp3_cli(wav_bytes, output, ffmpeg_path, retry),
+    )?;
+    commit(pending, mp3_file)
 }
 
 pub fn convert_hca_bytes_to_mp3_with_backend(
@@ -226,16 +232,19 @@ pub fn convert_hca_bytes_to_mp3_with_backend(
     backend: MediaBackend,
     retry: &RetryConfig,
 ) -> Result<(), ExportPipelineError> {
+    let pending = PendingFile::new(mp3_file);
+    let output = pending.path();
     run_media_backend_sync(
         backend,
         retry,
         "hca-bytes->mp3",
-        || media_ffi::convert_hca_bytes_to_mp3(hca_bytes, mp3_file),
+        || media_ffi::convert_hca_bytes_to_mp3(hca_bytes, output),
         || {
             let wav_bytes = crate::codec::decode_hca_bytes_to_wav_bytes(hca_bytes)?;
-            convert_wav_bytes_to_mp3_cli(&wav_bytes, mp3_file, ffmpeg_path, retry)
+            convert_wav_bytes_to_mp3_cli(&wav_bytes, output, ffmpeg_path, retry)
         },
-    )
+    )?;
+    commit(pending, mp3_file)
 }
 
 fn convert_wav_to_mp3_cli(
@@ -282,13 +291,16 @@ pub fn convert_wav_to_flac_with_backend(
     backend: MediaBackend,
     retry: &RetryConfig,
 ) -> Result<(), ExportPipelineError> {
+    let pending = PendingFile::new(flac_file);
+    let output = pending.path();
     run_media_backend_sync(
         backend,
         retry,
         "wav->flac",
-        || media_ffi::convert_wav_to_flac(wav_file, flac_file),
-        || convert_wav_to_flac_cli(wav_file, flac_file, ffmpeg_path, retry),
-    )
+        || media_ffi::convert_wav_to_flac(wav_file, output),
+        || convert_wav_to_flac_cli(wav_file, output, ffmpeg_path, retry),
+    )?;
+    commit(pending, flac_file)
 }
 
 pub fn convert_wav_bytes_to_flac_with_backend(
@@ -298,13 +310,16 @@ pub fn convert_wav_bytes_to_flac_with_backend(
     backend: MediaBackend,
     retry: &RetryConfig,
 ) -> Result<(), ExportPipelineError> {
+    let pending = PendingFile::new(flac_file);
+    let output = pending.path();
     run_media_backend_sync(
         backend,
         retry,
         "wav-bytes->flac",
-        || media_ffi::convert_wav_bytes_to_flac(wav_bytes, flac_file),
-        || convert_wav_bytes_to_flac_cli(wav_bytes, flac_file, ffmpeg_path, retry),
-    )
+        || media_ffi::convert_wav_bytes_to_flac(wav_bytes, output),
+        || convert_wav_bytes_to_flac_cli(wav_bytes, output, ffmpeg_path, retry),
+    )?;
+    commit(pending, flac_file)
 }
 
 pub fn convert_hca_bytes_to_flac_with_backend(
@@ -314,16 +329,19 @@ pub fn convert_hca_bytes_to_flac_with_backend(
     backend: MediaBackend,
     retry: &RetryConfig,
 ) -> Result<(), ExportPipelineError> {
+    let pending = PendingFile::new(flac_file);
+    let output = pending.path();
     run_media_backend_sync(
         backend,
         retry,
         "hca-bytes->flac",
-        || media_ffi::convert_hca_bytes_to_flac(hca_bytes, flac_file),
+        || media_ffi::convert_hca_bytes_to_flac(hca_bytes, output),
         || {
             let wav_bytes = crate::codec::decode_hca_bytes_to_wav_bytes(hca_bytes)?;
-            convert_wav_bytes_to_flac_cli(&wav_bytes, flac_file, ffmpeg_path, retry)
+            convert_wav_bytes_to_flac_cli(&wav_bytes, output, ffmpeg_path, retry)
         },
-    )
+    )?;
+    commit(pending, flac_file)
 }
 
 fn convert_wav_to_flac_cli(

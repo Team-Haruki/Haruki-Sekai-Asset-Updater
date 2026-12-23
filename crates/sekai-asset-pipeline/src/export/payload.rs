@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 
 use tracing::debug;
 
-use crate::{ExportPipelineError, PipelineRegionOptions as RegionConfig};
+use crate::{write_output_file, ExportPipelineError, PipelineRegionOptions as RegionConfig};
 
 use self::bundle::write_payload_bundle;
 use self::dedup::remove_byte_identical_semantic_duplicates;
@@ -217,13 +217,10 @@ pub(super) fn write_native_payload_file(
     target: &Path,
     payload: &[u8],
 ) -> Result<(), ExportPipelineError> {
-    match std::fs::write(target, payload) {
-        Ok(()) => Ok(()),
-        Err(source) => Err(ExportPipelineError::Io {
-            path: target.to_path_buf(),
-            source,
-        }),
-    }
+    write_output_file(target, payload).map_err(|source| ExportPipelineError::Io {
+        path: target.to_path_buf(),
+        source,
+    })
 }
 
 /// Benchmark switch for the flat execution shape.

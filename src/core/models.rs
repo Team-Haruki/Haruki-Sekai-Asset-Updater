@@ -19,6 +19,9 @@ pub enum AssetUpdateMode {
     #[default]
     Update,
     PrefetchRawBundles,
+    /// Shares what the region has exported with the regions of its
+    /// `export.share_with`, and downloads nothing.
+    ShareFiles,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -50,6 +53,7 @@ pub enum JobPhase {
     FetchingAssetInfo,
     PlanningDownloads,
     DownloadingBundles,
+    SharingFiles,
     PersistingState,
     SyncingChartHashes,
     Cancelled,
@@ -145,7 +149,7 @@ pub struct ExecutionPlan {
     pub pending_steps: Vec<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ExecutionSummary {
     pub discovered_bundles: usize,
     pub queued_downloads: usize,
@@ -185,6 +189,7 @@ impl JobSnapshot {
             kind: match request.mode {
                 AssetUpdateMode::Update => "asset_update".to_string(),
                 AssetUpdateMode::PrefetchRawBundles => "raw_bundle_prefetch".to_string(),
+                AssetUpdateMode::ShareFiles => "file_sharing".to_string(),
             },
             region: request.region.clone(),
             asset_version: request.asset_version.clone(),

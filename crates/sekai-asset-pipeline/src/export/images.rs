@@ -10,7 +10,7 @@ use image::error::{EncodingError, ImageFormatHint};
 use image::{ExtendedColorType, ImageEncoder, ImageError, ImageReader};
 
 use crate::{
-    ExportPipelineError, ImageEncodingOptions as ImageBackendConfig,
+    write_output_file, ExportPipelineError, ImageEncodingOptions as ImageBackendConfig,
     ImageFormat as ImageOutputFormat, PipelineRegionOptions as RegionConfig,
     PngCompression as ImagePngCompression, WebpEncoding,
 };
@@ -272,7 +272,7 @@ pub(super) fn write_encoded_image(
     output_file: &Path,
     encoded: &[u8],
 ) -> Result<(), ExportPipelineError> {
-    std::fs::write(output_file, encoded).map_err(|source| ExportPipelineError::Io {
+    write_output_file(output_file, encoded).map_err(|source| ExportPipelineError::Io {
         path: output_file.to_path_buf(),
         source,
     })
@@ -326,14 +326,9 @@ pub(super) fn write_dynamic_image_to_png_file(
 ) -> Result<(), ExportPipelineError> {
     let rgba = image.to_rgba8();
     let (width, height) = rgba.dimensions();
-    let writer = std::fs::File::create(png_file).map_err(|source| ExportPipelineError::Io {
-        path: png_file.to_path_buf(),
-        source,
-    })?;
-    let writer = std::io::BufWriter::new(writer);
-
+    let mut encoded = Vec::new();
     PngEncoder::new_with_quality(
-        writer,
+        &mut encoded,
         png_compression_type(compression),
         FilterType::Adaptive,
     )
@@ -341,7 +336,8 @@ pub(super) fn write_dynamic_image_to_png_file(
     .map_err(|source| ExportPipelineError::Image {
         path: png_file.to_path_buf(),
         source,
-    })
+    })?;
+    write_encoded_image(png_file, &encoded)
 }
 
 pub(super) fn write_dynamic_image_to_jpeg_file(
@@ -351,18 +347,14 @@ pub(super) fn write_dynamic_image_to_jpeg_file(
 ) -> Result<(), ExportPipelineError> {
     let rgb = image.to_rgb8();
     let (width, height) = rgb.dimensions();
-    let writer = std::fs::File::create(jpeg_file).map_err(|source| ExportPipelineError::Io {
-        path: jpeg_file.to_path_buf(),
-        source,
-    })?;
-    let writer = std::io::BufWriter::new(writer);
-
-    JpegEncoder::new_with_quality(writer, quality)
+    let mut encoded = Vec::new();
+    JpegEncoder::new_with_quality(&mut encoded, quality)
         .write_image(rgb.as_raw(), width, height, ExtendedColorType::Rgb8)
         .map_err(|source| ExportPipelineError::Image {
             path: jpeg_file.to_path_buf(),
             source,
-        })
+        })?;
+    write_encoded_image(jpeg_file, &encoded)
 }
 
 pub(super) fn png_compression_type(compression: ImagePngCompression) -> CompressionType {
