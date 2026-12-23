@@ -1,3 +1,4 @@
+use std::ffi::CString;
 use std::path::Path;
 use std::ptr;
 
@@ -23,15 +24,20 @@ const AVERROR_EOF: i32 = -541_478_725;
 
 const AVERROR_EAGAIN: i32 = -(ffi::EAGAIN as i32);
 
-pub fn convert_usm_to_mp4(usm_file: &Path, mp4_file: &Path) -> Result<(), ExportPipelineError> {
+pub fn convert_usm_to_mp4(
+    usm_file: &Path,
+    mp4_file: &Path,
+    crf: u8,
+) -> Result<(), ExportPipelineError> {
     ensure_ffmpeg_loaded()?;
-    unsafe { transcode_usm_file_to_mp4(usm_file, mp4_file) }
+    unsafe { transcode_usm_file_to_mp4(usm_file, mp4_file, crf) }
 }
 
 pub fn convert_m2v_to_mp4(
     m2v_file: &Path,
     mp4_file: &Path,
     frame_rate: Option<FrameRate>,
+    crf: u8,
 ) -> Result<(), ExportPipelineError> {
     ensure_ffmpeg_loaded()?;
     unsafe {
@@ -39,7 +45,7 @@ pub fn convert_m2v_to_mp4(
             m2v_file,
             Some("mpegvideo"),
             mp4_file,
-            OutputCodec::H264,
+            OutputCodec::H264 { crf },
             frame_rate,
         )
     }
@@ -49,6 +55,7 @@ pub fn convert_m2v_bytes_to_mp4(
     m2v_bytes: &[u8],
     mp4_file: &Path,
     frame_rate: Option<FrameRate>,
+    crf: u8,
 ) -> Result<(), ExportPipelineError> {
     ensure_ffmpeg_loaded()?;
     unsafe {
@@ -56,7 +63,7 @@ pub fn convert_m2v_bytes_to_mp4(
             m2v_bytes,
             Some("mpegvideo"),
             mp4_file,
-            OutputCodec::H264,
+            OutputCodec::H264 { crf },
             frame_rate,
         )
     }
@@ -118,7 +125,7 @@ fn ensure_ffmpeg_loaded() -> Result<(), ExportPipelineError> {
 
 #[derive(Debug, Clone, Copy)]
 enum OutputCodec {
-    H264,
+    H264 { crf: u8 },
     Aac,
     Mp3,
     Flac,
@@ -127,7 +134,7 @@ enum OutputCodec {
 impl OutputCodec {
     fn codec_id(self) -> ffi::AVCodecID {
         match self {
-            Self::H264 => ffi::AV_CODEC_ID_H264,
+            Self::H264 { .. } => ffi::AV_CODEC_ID_H264,
             Self::Aac => ffi::AV_CODEC_ID_AAC,
             Self::Mp3 => ffi::AV_CODEC_ID_MP3,
             Self::Flac => ffi::AV_CODEC_ID_FLAC,
@@ -136,7 +143,7 @@ impl OutputCodec {
 
     fn media_type(self) -> ffi::AVMediaType {
         match self {
-            Self::H264 => ffi::AVMEDIA_TYPE_VIDEO,
+            Self::H264 { .. } => ffi::AVMEDIA_TYPE_VIDEO,
             Self::Aac | Self::Mp3 | Self::Flac => ffi::AVMEDIA_TYPE_AUDIO,
         }
     }
@@ -145,6 +152,7 @@ impl OutputCodec {
 unsafe fn transcode_usm_file_to_mp4(
     input: &Path,
     output: &Path,
+    crf: u8,
 ) -> Result<(), ExportPipelineError> {
     let input_url = path_cstring(input)?;
     let input_ctx = InputContext::open_file(&input_url, None)?;
@@ -164,7 +172,7 @@ unsafe fn transcode_usm_file_to_mp4(
             input_ctx.ptr,
             output_ctx.ptr,
             video_stream_index,
-            OutputCodec::H264,
+            OutputCodec::H264 { crf },
             None,
         )
     }?;
@@ -515,6 +523,27 @@ impl TranscodeStream {
     }
 }
 
+/// Bitrate for an H.264 encoder that has no constant quality mode.
+const FALLBACK_VIDEO_BIT_RATE: i64 = 4_000_000;
+
+unsafe fn set_video_quality(
+    encoder_ctx: *mut ffi::AVCodecContext,
+    crf: u8,
+) -> Result<(), ExportPipelineError> {
+    let value = CString::new(crf.to_string())
+        .map_err(|_| media_error("video quality contains a NUL byte"))?;
+    unsafe {
+        let set = ffi::av_opt_set((*encoder_ctx).priv_data, c"crf".as_ptr(), value.as_ptr(), 0);
+        (*encoder_ctx).bit_rate = if set == 0 { 0 } else { FALLBACK_VIDEO_BIT_RATE };
+    }
+    Ok(())
+}
+
+/// A keyframe every two seconds: frequent enough to seek, without spending the file on keyframes.
+fn keyframe_interval(rate: ffi::AVRational) -> i32 {
+    (2 * rate.num / rate.den.max(1)).max(1)
+}
+
 unsafe fn configure_encoder(
     encoder_ctx: *mut ffi::AVCodecContext,
     encoder: *const ffi::AVCodec,
@@ -531,8 +560,9 @@ unsafe fn configure_encoder(
                 (*encoder_ctx).width = (*decoder_ctx).width;
                 (*encoder_ctx).sample_aspect_ratio = (*decoder_ctx).sample_aspect_ratio;
                 (*encoder_ctx).pix_fmt = choose_pixel_format(encoder, (*decoder_ctx).pix_fmt)?;
-                (*encoder_ctx).bit_rate = 4_000_000;
-                (*encoder_ctx).gop_size = 12;
+                if let OutputCodec::H264 { crf } = output_codec {
+                    set_video_quality(encoder_ctx, crf)?;
+                }
                 (*encoder_ctx).max_b_frames = 2;
                 let rate = frame_rate
                     .map(|rate| ffi::AVRational {
@@ -542,6 +572,7 @@ unsafe fn configure_encoder(
                     .or_else(|| valid_rational((*input_stream).avg_frame_rate))
                     .unwrap_or(ffi::AVRational { num: 30, den: 1 });
                 (*encoder_ctx).framerate = rate;
+                (*encoder_ctx).gop_size = keyframe_interval(rate);
                 (*encoder_ctx).time_base = ffi::AVRational {
                     num: rate.den,
                     den: rate.num,
@@ -851,6 +882,61 @@ mod tests {
     /// Input that is not audio must come back as an error, not a panic and not
     /// a truncated file. This path is all `unsafe`; a wrong turn is a crash in
     /// production rather than a failed job.
+    /// 60 frames of moving noise, 64x64 at 30 fps, as YUV4MPEG2.
+    fn noisy_video() -> Vec<u8> {
+        let mut video = b"YUV4MPEG2 W64 H64 F30:1 Ip A1:1 C420jpeg\n".to_vec();
+        let mut state = 1_u32;
+        for _ in 0..60 {
+            video.extend_from_slice(b"FRAME\n");
+            video.extend((0..64 * 64 * 3 / 2).map(|_| {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (state >> 24) as u8
+            }));
+        }
+        video
+    }
+
+    #[test]
+    fn video_is_encoded_with_the_configured_quality() {
+        ensure_ffmpeg_loaded().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let video = noisy_video();
+        let sizes = [18_u8, 40].map(|crf| {
+            let output = dir.path().join(format!("{crf}.mp4"));
+            let codec = OutputCodec::H264 { crf };
+            unsafe { transcode_memory_to_file(&video, Some("yuv4mpegpipe"), &output, codec, None) }
+                .unwrap();
+            let encoded = std::fs::read(&output).unwrap();
+            // x264 writes its settings into the stream.
+            let text = String::from_utf8_lossy(&encoded);
+            assert!(text.contains(&format!("crf={crf}.0")), "crf {crf}");
+            assert!(text.contains("keyint=60 "), "crf {crf}");
+            encoded.len()
+        });
+        assert!(sizes[1] * 2 < sizes[0], "{sizes:?}");
+    }
+
+    #[test]
+    fn an_encoder_without_constant_quality_gets_a_bitrate() {
+        ensure_ffmpeg_loaded().unwrap();
+        for (codec, bit_rate) in [
+            (ffi::AV_CODEC_ID_H264, 0),
+            (ffi::AV_CODEC_ID_MPEG2VIDEO, FALLBACK_VIDEO_BIT_RATE),
+        ] {
+            let encoder = unsafe { ffi::avcodec_find_encoder(codec) };
+            let context = CodecContext::new(encoder).unwrap();
+            unsafe { set_video_quality(context.ptr, 18) }.unwrap();
+            assert_eq!(unsafe { (*context.ptr).bit_rate }, bit_rate);
+        }
+    }
+
+    #[test]
+    fn keyframes_are_two_seconds_apart() {
+        for (num, den, frames) in [(24, 1, 48), (30_000, 1_001, 59), (1, 4, 1), (30, 0, 60)] {
+            assert_eq!(keyframe_interval(ffi::AVRational { num, den }), frames);
+        }
+    }
+
     #[test]
     fn garbage_input_is_rejected_without_panicking() {
         let dir = tempfile::tempdir().unwrap();

@@ -493,6 +493,34 @@ A rule applies to images exported from then on. To apply it to those already the
 remove their bundles from the region's download record while no job is running, and
 start an update: it downloads and exports just those again.
 
+## Video quality
+
+An exported MP4 is encoded with a constant quality instead of a fixed bitrate. Set it
+per region with `export.video.crf` (H.264, 1 to 51, default 18); a lower number means
+better quality and a larger file:
+
+```yaml
+regions:
+  jp:
+    export:
+      video:
+        formats: ["mp4"]
+        crf: 18
+```
+
+Six 2D music videos (576x328, MPEG-1 of about 1.4 Mbps in the game), 20 seconds of each,
+compared with the original:
+
+| Setting | Average bitrate | VMAF, average | VMAF, lowest |
+|---|---|---|---|
+| 4 Mbps (`ffi` backend up to 7.13.0) | 4041 kbps | 98.8 | 97.6 |
+| `crf: 18` | 1370 kbps | 97.4 | 96.0 |
+| `crf: 20` | 1083 kbps | 96.6 | 94.9 |
+| `crf: 22` | 839 kbps | 95.5 | 93.7 |
+
+A new value applies to the videos that are exported from then on. To encode the existing
+ones again, remove their bundles from the region's download record and run an update.
+
 ## Runtime app versions
 
 Nuverse regions put `provider.app_version` into their CDN URLs, and every region

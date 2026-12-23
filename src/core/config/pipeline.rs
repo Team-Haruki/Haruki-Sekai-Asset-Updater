@@ -106,6 +106,7 @@ pub fn pipeline_options(app_config: &AppConfig, region: &RegionConfig) -> Pipeli
                         .map(map_video_format)
                         .collect(),
                     direct_mp4: region.export.video.direct_mp4,
+                    crf: region.export.video.crf,
                 },
                 audio: AudioExportOptions {
                     formats: region

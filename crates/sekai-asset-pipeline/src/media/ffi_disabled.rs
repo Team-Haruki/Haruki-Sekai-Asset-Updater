@@ -3,7 +3,11 @@ use std::path::Path;
 use super::FrameRate;
 use crate::ExportPipelineError;
 
-pub fn convert_usm_to_mp4(_usm_file: &Path, _mp4_file: &Path) -> Result<(), ExportPipelineError> {
+pub fn convert_usm_to_mp4(
+    _usm_file: &Path,
+    _mp4_file: &Path,
+    _crf: u8,
+) -> Result<(), ExportPipelineError> {
     Err(ExportPipelineError::Media {
         message: "FFmpeg FFI backend was not compiled; enable the `media-ffi` feature".to_string(),
     })
@@ -13,6 +17,7 @@ pub fn convert_m2v_to_mp4(
     _m2v_file: &Path,
     _mp4_file: &Path,
     _frame_rate: Option<FrameRate>,
+    _crf: u8,
 ) -> Result<(), ExportPipelineError> {
     Err(ExportPipelineError::Media {
         message: "FFmpeg FFI backend was not compiled; enable the `media-ffi` feature".to_string(),
@@ -23,6 +28,7 @@ pub fn convert_m2v_bytes_to_mp4(
     _m2v_bytes: &[u8],
     _mp4_file: &Path,
     _frame_rate: Option<FrameRate>,
+    _crf: u8,
 ) -> Result<(), ExportPipelineError> {
     Err(ExportPipelineError::Media {
         message: "FFmpeg FFI backend was not compiled; enable the `media-ffi` feature".to_string(),

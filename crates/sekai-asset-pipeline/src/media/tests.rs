@@ -58,7 +58,7 @@ fn convert_usm_to_mp4_builds_ffmpeg_command() {
     fs::write(&input, b"dummy").unwrap();
     write_executable_script(
         &script_path,
-        "#!/bin/sh\nset -eu\nout=\"\"\nfor arg in \"$@\"; do\n  out=\"$arg\"\ndone\n: > \"$out\"\n",
+        "#!/bin/sh\nset -eu\nout=\"\"\nfor arg in \"$@\"; do\n  out=\"$arg\"\ndone\nprintf '%s ' \"$@\" > \"$out\"\n",
     );
 
     let runtime = tokio::runtime::Runtime::new().unwrap();
@@ -68,6 +68,7 @@ fn convert_usm_to_mp4_builds_ffmpeg_command() {
             &output,
             &script_path.to_string_lossy(),
             MediaBackend::Cli,
+            18,
             &RetryConfig {
                 attempts: 4,
                 initial_backoff_ms: 5,
@@ -76,7 +77,8 @@ fn convert_usm_to_mp4_builds_ffmpeg_command() {
         ))
         .unwrap();
 
-    assert!(output.exists());
+    let command = fs::read_to_string(&output).unwrap();
+    assert!(command.contains("-c:v libx264 -crf 18 "), "{command}");
 }
 
 #[test]
@@ -88,7 +90,7 @@ fn convert_m2v_to_mp4_removes_original_when_requested() {
     fs::write(&input, b"dummy").unwrap();
     write_executable_script(
         &script_path,
-        "#!/bin/sh\nset -eu\nout=\"\"\nfor arg in \"$@\"; do\n  out=\"$arg\"\ndone\n: > \"$out\"\n",
+        "#!/bin/sh\nset -eu\nout=\"\"\nfor arg in \"$@\"; do\n  out=\"$arg\"\ndone\nprintf '%s ' \"$@\" > \"$out\"\n",
     );
 
     let runtime = tokio::runtime::Runtime::new().unwrap();
@@ -103,6 +105,7 @@ fn convert_m2v_to_mp4_removes_original_when_requested() {
                 numerator: 30000,
                 denominator: 1001,
             }),
+            23,
             &RetryConfig {
                 attempts: 4,
                 initial_backoff_ms: 5,
@@ -112,7 +115,8 @@ fn convert_m2v_to_mp4_removes_original_when_requested() {
         .unwrap();
 
     assert!(!input.exists());
-    assert!(output.exists());
+    let command = fs::read_to_string(&output).unwrap();
+    assert!(command.contains("-c:v libx264 -crf 23 "), "{command}");
 }
 
 #[test]
@@ -138,6 +142,7 @@ fn convert_usm_to_mp4_retries_after_command_failure() {
             &output,
             &script_path.to_string_lossy(),
             MediaBackend::Cli,
+            18,
             &RetryConfig {
                 attempts: 4,
                 initial_backoff_ms: 1,
@@ -184,6 +189,7 @@ fn convert_usm_to_mp4_does_not_retry_deterministic_failure() {
         &output,
         &script_path.to_string_lossy(),
         MediaBackend::Cli,
+        18,
         &RetryConfig {
             attempts: 3,
             initial_backoff_ms: 1,
@@ -217,6 +223,7 @@ fn auto_backend_falls_back_to_cli() {
             &output,
             &script_path.to_string_lossy(),
             MediaBackend::Auto,
+            18,
             &RetryConfig {
                 attempts: 4,
                 initial_backoff_ms: 5,
@@ -327,6 +334,7 @@ fn disabled_ffi_backend_reports_every_unsupported_conversion() {
             &dir.path().join("usm.mp4"),
             "ffmpeg",
             MediaBackend::Ffi,
+            18,
             &retry,
         ))
         .is_err());
@@ -338,6 +346,7 @@ fn disabled_ffi_backend_reports_every_unsupported_conversion() {
             "ffmpeg",
             MediaBackend::Ffi,
             None,
+            18,
             &retry,
         ))
         .is_err());
@@ -348,6 +357,7 @@ fn disabled_ffi_backend_reports_every_unsupported_conversion() {
             "ffmpeg",
             MediaBackend::Ffi,
             None,
+            18,
             &retry,
         ))
         .is_err());
@@ -418,6 +428,7 @@ fn ffi_usm_to_mp4_handles_real_sample_when_available() {
             &output,
             "ffmpeg",
             MediaBackend::Ffi,
+            18,
             &RetryConfig {
                 attempts: 1,
                 initial_backoff_ms: 1,
@@ -457,6 +468,7 @@ fn cli_bytes_input_uses_system_temp_dir() {
             &script_path.to_string_lossy(),
             MediaBackend::Cli,
             None,
+            18,
             &RetryConfig {
                 attempts: 4,
                 initial_backoff_ms: 5,

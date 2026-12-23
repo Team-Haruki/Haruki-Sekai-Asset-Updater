@@ -188,6 +188,7 @@ regions:
         #     webp_quality: 85 # lossy; or webp_lossless: true
       video:
         formats: ["mp4"] # m2v | mp4
+        crf: 18 # H.264 quality, 1-51; lower is better and larger
         direct_mp4: true
       audio:
         formats: ["mp3"] # wav | flac | mp3
@@ -288,6 +289,7 @@ regions:
         formats: ["png"] # png | jpg | webp
       video:
         formats: ["mp4"] # m2v | mp4
+        crf: 18 # H.264 quality, 1-51; lower is better and larger
         direct_mp4: false
       audio:
         formats: ["mp3"] # wav | flac | mp3
