@@ -1037,6 +1037,27 @@ pub struct ImageExportConfig {
     pub formats: Vec<ImageOutputFormat>,
     /// The first rule that matches an image decides how it is encoded.
     pub rules: Vec<ImageRuleConfig>,
+    /// Small copies for web pages, in a directory of their own.
+    pub web: Option<WebImagesConfig>,
+}
+
+/// Lossy WebP copies of a region's PNG files. They are not among its exports, so
+/// whoever reads those does not come across them.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WebImagesConfig {
+    /// A copy has the same path in here as its image in `paths.asset_save_dir`.
+    pub dir: String,
+    /// Matched like the pattern of a rule: path below the region's directory,
+    /// without extension.
+    pub include: Vec<String>,
+    /// Instead of `backends.image.webp_quality`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quality: Option<u8>,
+    /// Storage providers that get the copies of what is exported. None by
+    /// default, whatever `upload` says about the exports.
+    #[serde(default)]
+    pub upload_providers: Vec<String>,
 }
 
 /// Encodes some of a region's images differently.
@@ -1070,6 +1091,7 @@ impl Default for ImageExportConfig {
         Self {
             formats: vec![ImageOutputFormat::Png],
             rules: Vec::new(),
+            web: None,
         }
     }
 }

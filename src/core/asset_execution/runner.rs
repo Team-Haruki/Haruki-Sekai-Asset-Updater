@@ -812,6 +812,20 @@ impl AssetExecutionContext {
             &post_process_summary.generated_files,
         )?;
 
+        // Before the upload, which may delete the images.
+        let web_started = Instant::now();
+        if region.export.images.web.is_some() {
+            let files = scoped_upload_files(
+                &job.payload_export.native_written_files,
+                &post_process_summary.generated_files,
+            );
+            Self::follow_with_web_images(app_config, region_name, region, progress, files).await?;
+            phase_ms.insert(
+                "post_process.web_images".to_string(),
+                web_started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64,
+            );
+        }
+
         // Publishing is separate from converting, so an upload failure is
         // reported as an upload failure rather than as a broken export.
         if !publishable_files.is_empty() {

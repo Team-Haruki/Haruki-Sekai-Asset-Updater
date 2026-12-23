@@ -44,8 +44,8 @@ const SHARE_WORKERS: usize = 8;
 
 /// What a region has exported.
 #[derive(Debug, Clone)]
-struct ExportTree {
-    root: PathBuf,
+pub(super) struct ExportTree {
+    pub(super) root: PathBuf,
     /// What is below `root` but not an export: the download record, and the raw
     /// bundles, which are shared by their own rules.
     excluded: Vec<PathBuf>,
@@ -110,7 +110,7 @@ impl ShareSummary {
 
 impl ExportTree {
     /// `None` for a region that exports nothing.
-    fn of(region_name: &str, region: &RegionConfig) -> Option<Self> {
+    pub(super) fn of(region_name: &str, region: &RegionConfig) -> Option<Self> {
         let raw_bundles = region.export.raw_bundles.as_ref();
         let catalog_dir = raw_bundles.and_then(|raw| raw.catalog_dir.clone());
         let record = region.paths.downloaded_asset_record_file.clone();
@@ -125,16 +125,25 @@ impl ExportTree {
 
     /// Where an export is below the region's directory. `None` for any other
     /// file: the updater appends to its own files in place.
-    fn relative<'a>(&self, file: &'a Path) -> Option<&'a Path> {
+    pub(super) fn relative<'a>(&self, file: &'a Path) -> Option<&'a Path> {
         let relative = file.strip_prefix(&self.root).ok()?;
         let is_nested = relative.components().nth(1).is_some();
         let is_excluded = self.excluded.iter().any(|path| file.starts_with(path));
         (is_nested && !is_excluded && !is_hidden(relative)).then_some(relative)
     }
 
+    /// The copies for web pages. `None` for a region that makes none.
+    fn of_web_images(_: &str, region: &RegionConfig) -> Option<Self> {
+        let web = region.export.images.web.as_ref()?;
+        Some(Self {
+            root: PathBuf::from(&web.dir),
+            excluded: Vec::new(),
+        })
+    }
+
     /// Finds the exports below `dir`. The region may be exporting meanwhile, so
     /// what is gone again is no error.
-    fn walk(
+    pub(super) fn walk(
         &self,
         dir: &Path,
         stopped: &impl Fn() -> bool,
@@ -165,15 +174,33 @@ impl SharedFiles {
         region_name: &str,
         region: &RegionConfig,
     ) -> Option<Self> {
+        Self::of_trees(app_config, region_name, region, ExportTree::of)
+    }
+
+    /// The same for the copies of `export.images.web`.
+    pub(super) fn of_web_images(
+        app_config: &AppConfig,
+        region_name: &str,
+        region: &RegionConfig,
+    ) -> Option<Self> {
+        Self::of_trees(app_config, region_name, region, ExportTree::of_web_images)
+    }
+
+    fn of_trees(
+        app_config: &AppConfig,
+        region_name: &str,
+        region: &RegionConfig,
+        tree_of: fn(&str, &RegionConfig) -> Option<ExportTree>,
+    ) -> Option<Self> {
         let sources = region.export.share_with.iter().enumerate();
         let sources = sources.filter_map(|(place, name)| {
-            let tree = ExportTree::of(name, app_config.regions.get(name)?)?;
+            let tree = tree_of(name, app_config.regions.get(name)?)?;
             let is_mutual = leads_to(app_config, name, region_name);
             let rank = if is_mutual { ANY_FILE } else { place };
             Some(Source { tree, rank })
         });
         Some(Self {
-            own: ExportTree::of(region_name, region)?,
+            own: tree_of(region_name, region)?,
             sources: sources.collect(),
         })
     }
@@ -243,7 +270,7 @@ impl SharedFiles {
 
     /// Shares every file the region has with any that has the same content, its
     /// own ones included.
-    fn share_tree(
+    pub(super) fn share_tree(
         &self,
         stopped: impl Fn() -> bool + Sync,
         report: impl Fn(&ShareSummary) + Sync,
@@ -477,14 +504,14 @@ fn links(_: &Metadata) -> u64 {
     1
 }
 
-fn unless_gone<T>(result: std::io::Result<T>) -> std::io::Result<Option<T>> {
+pub(super) fn unless_gone<T>(result: std::io::Result<T>) -> std::io::Result<Option<T>> {
     match result {
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
         result => result.map(Some),
     }
 }
 
-fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+pub(super) fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
@@ -501,11 +528,26 @@ fn is_hidden(path: &Path) -> bool {
 
 /// Ends the work on other threads when the job no longer waits for it, because
 /// then it no longer holds the region either.
-struct StopOnDrop(Arc<AtomicBool>);
+pub(super) struct StopOnDrop(Arc<AtomicBool>);
 
 impl Drop for StopOnDrop {
     fn drop(&mut self) {
         self.0.store(true, Ordering::SeqCst);
+    }
+}
+
+impl StopOnDrop {
+    /// The guard, and what tells whether it is gone or the job is cancelled.
+    pub(super) fn new(
+        cancel_flag: &Option<Arc<AtomicBool>>,
+    ) -> (Self, impl Fn() -> bool + Send + Sync + 'static) {
+        let guard = Self(Arc::default());
+        let flags = [Some(guard.0.clone()), cancel_flag.clone()];
+        let stopped = move || {
+            let mut flags = flags.iter().flatten();
+            flags.any(|flag| flag.load(Ordering::SeqCst))
+        };
+        (guard, stopped)
     }
 }
 
@@ -529,12 +571,7 @@ impl AssetExecutionContext {
         };
         let region = self.region_name.clone();
         send("sharing exported files".to_string());
-        let guard = StopOnDrop(Arc::default());
-        let flags = [Some(guard.0.clone()), cancel_flag.clone()];
-        let stopped = move || {
-            let mut flags = flags.iter().flatten();
-            flags.any(|flag| flag.load(Ordering::SeqCst))
-        };
+        let (guard, stopped) = StopOnDrop::new(&cancel_flag);
         let summary = tokio::task::spawn_blocking(move || {
             let report = |summary: &ShareSummary| {
                 tracing::info!(region = %region, summary = ?summary, "sharing exported files");

@@ -166,7 +166,7 @@ fn image_rules(backend: &ImageBackendConfig, images: &ImageExportConfig) -> Vec<
 
 /// The options are made for every bundle, so a pattern is compiled only once.
 /// `None` for one that the validation has refused.
-fn compiled(pattern: &str) -> Option<Regex> {
+pub(crate) fn compiled(pattern: &str) -> Option<Regex> {
     static PATTERNS: LazyLock<Mutex<HashMap<String, Regex>>> = LazyLock::new(Mutex::default);
 
     let mut patterns = PATTERNS.lock().unwrap_or_else(PoisonError::into_inner);

@@ -67,7 +67,7 @@ fn run_real_assetstudio_export(bundle_path: String) {
             },
             images: haruki_sekai_asset_updater::core::config::ImageExportConfig {
                 formats: vec![haruki_sekai_asset_updater::core::config::ImageOutputFormat::Png],
-                rules: Vec::new(),
+                ..Default::default()
             },
             ..RegionExportConfig::default()
         },

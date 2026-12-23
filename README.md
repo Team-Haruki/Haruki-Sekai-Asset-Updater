@@ -493,6 +493,45 @@ A rule applies to images exported from then on. To apply it to those already the
 remove their bundles from the region's download record while no job is running, and
 start an update: it downloads and exports just those again.
 
+### Copies for web pages
+
+A rule puts the WebP file beside the PNG file, among the exports, where every program
+that reads the exports finds it. `export.images.web` makes lossy WebP copies in a
+directory of their own instead, for each region that sets it:
+
+```yaml
+regions:
+  jp:
+    paths:
+      asset_save_dir: ./Data/jp-assets
+    export:
+      images:
+        formats: ["png"]
+        web:
+          dir: ./Data/webp/jp-assets
+          include:
+            - "^startapp/music/jacket/"
+            - "^(startapp|ondemand)/character/member/.*/card_(normal|after_training)$"
+          quality: 85
+          # upload_providers: ["garage-webp"]
+```
+
+- `include` is matched like the `pattern` of a rule. `startapp/music/jacket/a/a.png`
+  gets the copy `<dir>/startapp/music/jacket/a/a.webp`.
+- `dir` must be outside every region's `asset_save_dir` and every other `web.dir`.
+- `quality` (1 to 100) defaults to `backends.image.webp_quality`.
+- An export makes the copies of its images right away. Regions that share files
+  (`share_with`) also share the copies.
+- `upload_providers` names the storage providers that get them. Without it they stay on
+  disk, also when the exports are uploaded. Give them a provider with a prefix of its own,
+  such as `webp/{region}-assets`, or they end up beside the exports.
+
+A job with `mode: "web_images"` makes the copies that are missing or older than their
+image from the PNG files on disk, and deletes those whose image is gone or no longer
+included. It downloads and uploads nothing. Run it once after setting `web`, and after
+changing `include`. After changing `quality`, delete `dir` first: a copy does not tell
+how it was made. A region that deletes its images after the upload cannot run it.
+
 ## Video quality
 
 An exported MP4 is encoded with a constant quality instead of a fixed bitrate. Set it

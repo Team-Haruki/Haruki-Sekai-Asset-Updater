@@ -23,6 +23,9 @@ pub enum AssetUpdateMode {
     /// those of its `export.share_with`, and downloads nothing. The other
     /// regions' files stay as they are.
     ShareFiles,
+    /// Makes the missing and outdated copies of `export.images.web` from the
+    /// exported PNG files, and downloads nothing.
+    WebImages,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -55,6 +58,7 @@ pub enum JobPhase {
     PlanningDownloads,
     DownloadingBundles,
     SharingFiles,
+    EncodingWebImages,
     PersistingState,
     SyncingChartHashes,
     Cancelled,
@@ -191,6 +195,7 @@ impl JobSnapshot {
                 AssetUpdateMode::Update => "asset_update".to_string(),
                 AssetUpdateMode::PrefetchRawBundles => "raw_bundle_prefetch".to_string(),
                 AssetUpdateMode::ShareFiles => "file_sharing".to_string(),
+                AssetUpdateMode::WebImages => "web_images".to_string(),
             },
             region: request.region.clone(),
             asset_version: request.asset_version.clone(),

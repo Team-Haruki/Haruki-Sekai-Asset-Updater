@@ -15,6 +15,7 @@ mod runner;
 mod shared_files;
 #[cfg(test)]
 mod test_support;
+mod web_images;
 
 pub use model::AssetExecutionContext;
 pub use planning::should_download_bundle;

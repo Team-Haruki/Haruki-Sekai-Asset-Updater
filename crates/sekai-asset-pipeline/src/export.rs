@@ -16,6 +16,7 @@ mod selectors;
 mod tasks;
 mod types;
 mod unity;
+mod web_images;
 
 use self::limits::configure_cpu_budget_throttle;
 use self::unity::run_unity_rs_object_export;
@@ -28,6 +29,7 @@ pub use self::types::{
     NativeSemanticExportPathRegistry, NativeSkippedObjectRead, PostProcessSummary,
     UnityAssetBundlePayloadExport,
 };
+pub use self::web_images::write_web_image;
 
 pub fn get_export_group(export_path: &str) -> &'static str {
     if export_path.is_empty() {

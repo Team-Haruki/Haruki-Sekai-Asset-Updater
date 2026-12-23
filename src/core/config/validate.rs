@@ -195,6 +195,7 @@ pub(super) fn validate_regions(config: &AppConfig) -> Result<(), ConfigError> {
         }
     }
     validate_file_sharing(&config.regions)?;
+    validate_web_images(&config.regions)?;
     validate_raw_bundle_sharing(&config.regions)
 }
 
@@ -332,6 +333,66 @@ fn validate_file_sharing(regions: &BTreeMap<String, RegionConfig>) -> Result<(),
         }
     }
     Ok(())
+}
+
+/// Copies for web pages have a directory of their own: among the exports, they
+/// would be exports to everyone who reads those.
+fn validate_web_images(regions: &BTreeMap<String, RegionConfig>) -> Result<(), ConfigError> {
+    let export_dirs = regions.iter().filter_map(|(name, region)| {
+        let dir = region.paths.asset_save_dir.as_deref()?;
+        Some((name, "paths.asset_save_dir", dir))
+    });
+    let web_dirs = regions.iter().filter_map(|(name, region)| {
+        let web = region.export.images.web.as_ref()?;
+        Some((name, "export.images.web.dir", web.dir.as_str()))
+    });
+    let dirs: Vec<_> = export_dirs.chain(web_dirs).collect();
+    for (name, region) in regions {
+        let Some(web) = &region.export.images.web else {
+            continue;
+        };
+        let field = |field: &str| format!("regions.{name}.export.images.web.{field}");
+        let invalid = |name: &str, value: &str, expected: &str| {
+            Err(ConfigError::InvalidValue {
+                field: field(name),
+                value: value.to_string(),
+                expected: expected.to_string(),
+            })
+        };
+        if web.dir.trim().is_empty() {
+            return invalid("dir", "", "a directory");
+        }
+        if region.paths.asset_save_dir.is_none() {
+            return invalid("dir", &web.dir, "a region with a paths.asset_save_dir");
+        }
+        let overlapping = dirs.iter().find(|(owner, setting, dir)| {
+            let is_itself = *owner == name && *setting == "export.images.web.dir";
+            !is_itself && directories_overlap(&web.dir, dir)
+        });
+        if let Some((owner, setting, _)) = overlapping {
+            let expected = format!("a directory apart from regions.{owner}.{setting}");
+            return invalid("dir", &web.dir, &expected);
+        }
+        if web.include.is_empty() {
+            return invalid("include", "[]", "at least one pattern");
+        }
+        validate_regex_patterns(&field("include"), &web.include)?;
+        if let Some(quality) = web.quality {
+            validate_quality(&field("quality"), quality)?;
+        }
+    }
+    Ok(())
+}
+
+/// Whether one directory is the other or in it, as far as the paths tell.
+fn directories_overlap(left: &str, right: &str) -> bool {
+    let parts = |path: &str| {
+        let parts = Path::new(path).components();
+        let parts = parts.filter(|part| *part != Component::CurDir);
+        parts.map(|part| part.as_os_str().to_owned()).collect()
+    };
+    let (left, right): (Vec<_>, Vec<_>) = (parts(left), parts(right));
+    left.starts_with(&right) || right.starts_with(&left)
 }
 
 /// Every region a raw export links from must export raw bundles of the same
@@ -802,6 +863,56 @@ regions:
             let error = config(unusable).validate().unwrap_err().to_string();
             assert!(error.contains("regions.en.export.share_with"), "{error}");
         }
+    }
+
+    #[test]
+    fn copies_for_web_pages_have_a_directory_of_their_own() {
+        let check = |web: &str| {
+            let mut regions = BTreeMap::new();
+            for name in ["en", "jp"] {
+                let mut region = RegionConfig::default();
+                region.paths.asset_save_dir = Some(format!("./Data/{name}-assets"));
+                regions.insert(name.to_string(), region);
+            }
+            let web_of = |yaml: &str| Some(yaml_serde::from_str(yaml).unwrap());
+            let en = regions.get_mut("en").unwrap();
+            en.export.images.web = web_of("{dir: ./Data/web/en, include: [a]}");
+            regions.get_mut("jp").unwrap().export.images.web = web_of(web);
+            validate_web_images(&regions).map_err(|error| error.to_string())
+        };
+        let good = "{dir: Data/web/jp, include: ['^startapp/'], quality: 85}";
+        assert_eq!(check(good), Ok(()));
+        for (web, problem) in [
+            ("{dir: '', include: [a]}", "web.dir"),
+            (
+                "{dir: Data/jp-assets, include: [a]}",
+                "jp.paths.asset_save_dir",
+            ),
+            (
+                "{dir: ./Data/en-assets/web, include: [a]}",
+                "en.paths.asset_save_dir",
+            ),
+            ("{dir: Data, include: [a]}", "en.export.images.web.dir"),
+            ("{dir: Data/web, include: [a]}", "en.export.images.web.dir"),
+            ("{dir: Data/web/jp, include: []}", "web.include"),
+            ("{dir: Data/web/jp, include: ['(']}", "web.include"),
+            (
+                "{dir: Data/web/jp, include: [a], quality: 0}",
+                "web.quality",
+            ),
+        ] {
+            let error = check(web).unwrap_err();
+            assert!(error.contains(problem), "{web}: {error}");
+        }
+
+        let mut region = RegionConfig::default();
+        region.export.images.web = Some(yaml_serde::from_str(good).unwrap());
+        let regions = BTreeMap::from([("jp".to_string(), region)]);
+        let error = validate_web_images(&regions).unwrap_err().to_string();
+        assert!(
+            error.contains("a region with a paths.asset_save_dir"),
+            "{error}"
+        );
     }
 
     #[test]
