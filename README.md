@@ -497,7 +497,8 @@ start an update: it downloads and exports just those again.
 
 An exported MP4 is encoded with a constant quality instead of a fixed bitrate. Set it
 per region with `export.video.crf` (H.264, 1 to 51, default 18); a lower number means
-better quality and a larger file:
+better quality and a larger file. An FFmpeg build whose H.264 encoder has no such mode
+uses 4 Mbps instead:
 
 ```yaml
 regions:

@@ -541,7 +541,8 @@ unsafe fn set_video_quality(
 
 /// A keyframe every two seconds: frequent enough to seek, without spending the file on keyframes.
 fn keyframe_interval(rate: ffi::AVRational) -> i32 {
-    (2 * rate.num / rate.den.max(1)).max(1)
+    let frames = 2 * i64::from(rate.num) / i64::from(rate.den.max(1));
+    frames.clamp(1, i64::from(i32::MAX)) as i32
 }
 
 unsafe fn configure_encoder(
@@ -701,6 +702,8 @@ unsafe fn prepare_frame_for_encoder(
                 decoded
             };
             (*frame).pts = *frame_index;
+            // A decoded frame keeps its type, and x264 would repeat every keyframe of the source.
+            (*frame).pict_type = ffi::AV_PICTURE_TYPE_NONE;
             *frame_index += 1;
             Ok(frame)
         } else if codec_type == ffi::AVMEDIA_TYPE_AUDIO {
@@ -916,6 +919,72 @@ mod tests {
         assert!(sizes[1] * 2 < sizes[0], "{sizes:?}");
     }
 
+    /// 60 grey MPEG-2 frames, all of them keyframes.
+    fn intra_only_video() -> Vec<u8> {
+        let mut video = Vec::new();
+        unsafe {
+            let encoder = ffi::avcodec_find_encoder(ffi::AV_CODEC_ID_MPEG2VIDEO);
+            let context = CodecContext::new(encoder).unwrap();
+            (*context.ptr).width = 64;
+            (*context.ptr).height = 64;
+            (*context.ptr).pix_fmt = ffi::AV_PIX_FMT_YUV420P;
+            (*context.ptr).time_base = ffi::AVRational { num: 1, den: 30 };
+            (*context.ptr).framerate = ffi::AVRational { num: 30, den: 1 };
+            (*context.ptr).gop_size = 0;
+            assert_eq!(ffi::avcodec_open2(context.ptr, encoder, ptr::null_mut()), 0);
+
+            let frame = Frame::new().unwrap();
+            (*frame.ptr).width = 64;
+            (*frame.ptr).height = 64;
+            (*frame.ptr).format = ffi::AV_PIX_FMT_YUV420P;
+            assert_eq!(ffi::av_frame_get_buffer(frame.ptr, 0), 0);
+            for (plane, rows) in [(0, 64), (1, 32), (2, 32)] {
+                let size = (*frame.ptr).linesize[plane] as usize * rows;
+                ptr::write_bytes((*frame.ptr).data[plane], 128, size);
+            }
+
+            let packet = Packet::new().unwrap();
+            for index in 0..=60 {
+                (*frame.ptr).pts = index;
+                let input = if index < 60 {
+                    frame.ptr
+                } else {
+                    ptr::null_mut()
+                };
+                assert_eq!(ffi::avcodec_send_frame(context.ptr, input), 0);
+                while ffi::avcodec_receive_packet(context.ptr, packet.ptr) == 0 {
+                    let size = (*packet.ptr).size as usize;
+                    video.extend_from_slice(std::slice::from_raw_parts((*packet.ptr).data, size));
+                    ffi::av_packet_unref(packet.ptr);
+                }
+            }
+        }
+        video
+    }
+
+    #[test]
+    fn keyframes_of_the_source_are_not_repeated() {
+        ensure_ffmpeg_loaded().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let output = dir.path().join("video.mp4");
+        let codec = OutputCodec::H264 { crf: 30 };
+        let video = intra_only_video();
+        let rate = Some(FrameRate::from_tuple((30, 1)));
+        unsafe { transcode_memory_to_file(&video, Some("mpegvideo"), &output, codec, rate) }
+            .unwrap();
+
+        let url = path_cstring(&output).unwrap();
+        let input = unsafe { InputContext::open_file(&url, None) }.unwrap();
+        let packet = Packet::new().unwrap();
+        let (mut frames, mut keyframes) = (0, 0);
+        while unsafe { ffi::av_read_frame(input.ptr, packet.ptr) } >= 0 {
+            frames += 1;
+            keyframes += unsafe { (*packet.ptr).flags } & ffi::AV_PKT_FLAG_KEY as i32;
+            unsafe { ffi::av_packet_unref(packet.ptr) };
+        }
+        assert_eq!((frames, keyframes), (60, 1));
+    }
+
     #[test]
     fn an_encoder_without_constant_quality_gets_a_bitrate() {
         ensure_ffmpeg_loaded().unwrap();
@@ -932,7 +1001,13 @@ mod tests {
 
     #[test]
     fn keyframes_are_two_seconds_apart() {
-        for (num, den, frames) in [(24, 1, 48), (30_000, 1_001, 59), (1, 4, 1), (30, 0, 60)] {
+        for (num, den, frames) in [
+            (24, 1, 48),
+            (30_000, 1_001, 59),
+            (1_200_000_000, 40_000_000, 60),
+            (1, 4, 1),
+            (30, 0, 60),
+        ] {
             assert_eq!(keyframe_interval(ffi::AVRational { num, den }), frames);
         }
     }
