@@ -39,11 +39,12 @@ pub use crypto::{
 };
 pub use error::{CodecError, ExportPipelineError, PipelineError};
 pub use export::{
-    export_unity_asset_bundle_payloads, export_unity_asset_bundle_payloads_with_registry,
-    extract_unity_asset_bundle, flat_pipeline_enabled, get_export_group,
-    post_process_exported_files, scan_all_files, scoped_upload_files, NativeInMemoryMediaSource,
-    NativeObjectReadPlanStats, NativeObjectTypeReadStats, NativeSemanticExportPathRegistry,
-    NativeSkippedObjectRead, PostProcessSummary, UnityAssetBundlePayloadExport,
+    encode_png, export_unity_asset_bundle_payloads,
+    export_unity_asset_bundle_payloads_with_registry, extract_unity_asset_bundle,
+    flat_pipeline_enabled, get_export_group, post_process_exported_files, scan_all_files,
+    scoped_upload_files, NativeInMemoryMediaSource, NativeObjectReadPlanStats,
+    NativeObjectTypeReadStats, NativeSemanticExportPathRegistry, NativeSkippedObjectRead,
+    PostProcessSummary, UnityAssetBundlePayloadExport,
 };
 pub use manifest::{asset_category_name, AssetBundleDetail, AssetBundleInfo, AssetCategory};
 pub use media::{

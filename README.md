@@ -656,7 +656,9 @@ successful uploads are not rolled back.
   CPU usage; leave it disabled for full-throughput export runs.
 - `backends.image` controls Rust-side image encoding. Keep
   `png_compression: fast` for high-throughput exports unless smaller PNG output
-  is more important than CPU time. WebP is lossless with `webp_lossless: true` (the
+  is more important than CPU time. `oxipng` makes the smallest files, about a fifth
+  smaller than `fast`, but takes roughly a hundred times its CPU time. All settings
+  are lossless and keep the four channels. WebP is lossless with `webp_lossless: true` (the
   default), else lossy with `webp_quality` (85). See
   [Image rules](#image-rules) to choose it for some images only.
 - `concurrency.post_process` limits bundle post-processing. Keep it near the

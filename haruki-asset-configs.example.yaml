@@ -41,7 +41,7 @@ backends:
     ffmpeg_path: "ffmpeg"
   image:
     backend: "rust"
-    png_compression: "fast" # fast | default | best
+    png_compression: "fast" # fast | default | best | oxipng (smallest, slowest)
     webp_lossless: true # false = lossy, with webp_quality
     webp_quality: 85 # 1-100
     jpeg_quality: 95

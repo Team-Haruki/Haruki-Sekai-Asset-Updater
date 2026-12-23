@@ -226,6 +226,7 @@ pub enum ImagePngCompression {
     Fast,
     Default,
     Best,
+    Oxipng,
 }
 
 impl FromStr for ImagePngCompression {
@@ -236,10 +237,11 @@ impl FromStr for ImagePngCompression {
             "fast" => Ok(Self::Fast),
             "default" => Ok(Self::Default),
             "best" => Ok(Self::Best),
+            "oxipng" => Ok(Self::Oxipng),
             other => Err(ConfigError::InvalidValue {
                 field: "backends.image.png_compression".to_string(),
                 value: other.to_string(),
-                expected: "fast, default, or best".to_string(),
+                expected: "fast, default, best, or oxipng".to_string(),
             }),
         }
     }
@@ -1415,6 +1417,7 @@ raw_bundles:
             ("fast", ImagePngCompression::Fast),
             ("default", ImagePngCompression::Default),
             ("best", ImagePngCompression::Best),
+            ("OxiPNG", ImagePngCompression::Oxipng),
         ] {
             assert_eq!(value.parse::<ImagePngCompression>().unwrap(), expected);
         }
