@@ -55,8 +55,21 @@ struct ExportTree {
 #[derive(Debug, Clone)]
 pub(super) struct SharedFiles {
     own: ExportTree,
-    sources: Vec<ExportTree>,
+    sources: Vec<Source>,
 }
+
+/// Another region to share files with.
+#[derive(Debug, Clone)]
+struct Source {
+    tree: ExportTree,
+    /// Whose file to take when several have it, the lowest first. Its place in
+    /// `share_with` for a region that never shares with this one, not even
+    /// through others: its files stay what they are. The rest are all equal.
+    rank: usize,
+}
+
+/// The rank of a file that can still become a name of any other.
+const ANY_FILE: usize = usize::MAX;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct ShareSummary {
@@ -152,9 +165,13 @@ impl SharedFiles {
         region_name: &str,
         region: &RegionConfig,
     ) -> Option<Self> {
-        let sources = region.export.share_with.iter();
-        let sources =
-            sources.filter_map(|name| ExportTree::of(name, app_config.regions.get(name)?));
+        let sources = region.export.share_with.iter().enumerate();
+        let sources = sources.filter_map(|(place, name)| {
+            let tree = ExportTree::of(name, app_config.regions.get(name)?)?;
+            let is_mutual = leads_to(app_config, name, region_name);
+            let rank = if is_mutual { ANY_FILE } else { place };
+            Some(Source { tree, rank })
+        });
         Some(Self {
             own: ExportTree::of(region_name, region)?,
             sources: sources.collect(),
@@ -218,8 +235,8 @@ impl SharedFiles {
         let sources = self.sources.iter();
         sources
             .flat_map(|source| {
-                let places = places.iter().map(|place| source.root.join(place));
-                places.filter(|place| source.relative(place).is_some())
+                let places = places.iter().map(|place| source.tree.root.join(place));
+                places.filter(|place| source.tree.relative(place).is_some())
             })
             .collect()
     }
@@ -268,13 +285,13 @@ impl SharedFiles {
     ) -> std::io::Result<HashMap<(u64, u64), StoredFiles>> {
         std::fs::metadata(&self.own.root)?;
         let found = Mutex::new(HashMap::<_, StoredFiles>::new());
-        let sources = self.sources.iter().enumerate();
-        let trees = sources.map(|(source, tree)| (tree, Some(source)));
+        let trees = self.sources.iter();
+        let trees = trees.map(|source| (&source.tree, Some(source.rank)));
         let walk_found = &found;
         std::thread::scope(|scope| {
             let walks: Vec<_> = trees
                 .chain([(&self.own, None)])
-                .map(|(tree, source)| {
+                .map(|(tree, rank)| {
                     let mut add = move |path, metadata: &Metadata| {
                         if metadata.len() > 0 {
                             let mut found = locked(walk_found);
@@ -283,10 +300,18 @@ impl SharedFiles {
                             let files = found.entry((device, metadata.len())).or_default();
                             // Without an ID every name is a file of its own.
                             let number = id.map_or(files.len() as u64, |(_, number)| number);
-                            files.entry(number).or_default().add(path, metadata, source);
+                            files.entry(number).or_default().add(path, metadata, rank);
                         }
                     };
-                    scope.spawn(move || tree.walk(&tree.root, stopped, &mut add))
+                    scope.spawn(move || match tree.walk(&tree.root, stopped, &mut add) {
+                        // This region cannot repair another one.
+                        Err(error) if rank.is_some() => {
+                            let path = tree.root.display();
+                            tracing::warn!(%path, %error, "another region skipped");
+                            Ok(())
+                        }
+                        walked => walked,
+                    })
                 })
                 .collect();
             let mut walks = walks.into_iter().map(|walk| walk.join());
@@ -304,7 +329,7 @@ struct StoredFile {
     links: u64,
     /// In the region's own directory. These are the ones to replace.
     ours: Vec<PathBuf>,
-    /// The first of the other regions that has the file, and a name it has there.
+    /// The lowest rank of the other regions that have it, and a name it has there.
     theirs: Option<(usize, PathBuf)>,
 }
 
@@ -312,14 +337,14 @@ struct StoredFile {
 type StoredFiles = HashMap<u64, StoredFile>;
 
 impl StoredFile {
-    fn add(&mut self, path: PathBuf, metadata: &Metadata, source: Option<usize>) {
+    fn add(&mut self, path: PathBuf, metadata: &Metadata, rank: Option<usize>) {
         self.links = links(metadata);
-        let Some(source) = source else {
+        let Some(rank) = rank else {
             return self.ours.push(path);
         };
         let known = self.theirs.as_ref();
-        if known.is_none_or(|(known, _)| source < *known) {
-            self.theirs = Some((source, path));
+        if known.is_none_or(|(known, _)| rank < *known) {
+            self.theirs = Some((rank, path));
         }
     }
 
@@ -356,17 +381,20 @@ fn share_same_content(
         match content {
             Ok(Some(content)) => by_content.entry(content).or_default().push((number, file)),
             Ok(None) => {}
-            Err(error) => add(name, Err(error)),
+            Err(error) if file.is_ours() => add(name, Err(error)),
+            Err(error) => {
+                tracing::warn!(path = %name.display(), error = %error, "another region's file skipped");
+            }
         }
     }
     for same in by_content.into_values() {
-        // Another region's before one that only this region has, because that
-        // region need not share with this one. Of its files the one with the most
-        // names, so that the next region to share chooses the same.
+        // Of those that can still change, the one with the most names. It only gets
+        // more of them, so the regions come to the same file in the end, in
+        // whatever order they share.
         let kept = same.iter().enumerate();
         let kept = kept.min_by_key(|(_, (number, file))| {
-            let source = file.theirs.as_ref().map(|(source, _)| *source);
-            (source.unwrap_or(usize::MAX), Reverse(file.links), *number)
+            let rank = file.theirs.as_ref().map(|(rank, _)| *rank);
+            (rank.unwrap_or(ANY_FILE), Reverse(file.links), *number)
         });
         let Some((kept, target)) = kept.and_then(|(at, (_, file))| Some((at, file.name()?))) else {
             continue;
@@ -417,6 +445,25 @@ fn replace_with_link(file: &Path, other: &Path) -> std::io::Result<Shared> {
         0
     };
     Ok(Shared::Linked { freed_bytes })
+}
+
+/// Whether `from` shares files with `to`, directly or through other regions.
+fn leads_to(app_config: &AppConfig, from: &str, to: &str) -> bool {
+    let mut reached = vec![from];
+    let mut next = 0;
+    while let Some(name) = reached.get(next) {
+        if *name == to {
+            return true;
+        }
+        next += 1;
+        let region = app_config.regions.get(*name).into_iter();
+        for source in region.flat_map(|region| &region.export.share_with) {
+            if !reached.contains(&source.as_str()) {
+                reached.push(source);
+            }
+        }
+    }
+    false
 }
 
 /// How many names a file has.
@@ -807,6 +854,55 @@ mod tests {
         assert_eq!(share(), expected);
     }
 
+    /// Whatever the order of the lists, sharing again and again ends with one file.
+    #[test]
+    fn regions_do_not_pass_their_copies_around() {
+        for lists in [
+            [
+                ("jp", vec!["en", "tw"]),
+                ("en", vec!["tw", "jp"]),
+                ("tw", vec!["jp", "en"]),
+            ],
+            [("jp", vec!["en"]), ("en", vec!["tw"]), ("tw", vec!["jp"])],
+            [("tw", vec!["en", "jp"]), ("en", vec!["jp"]), ("jp", vec![])],
+        ] {
+            let mut setup = Setup::new();
+            for (region, list) in &lists {
+                let config = setup.config.regions.get_mut(*region).unwrap();
+                config.export.share_with = list.iter().map(|name| (*name).to_string()).collect();
+                setup.write(&format!("{region}/startapp/a.png"), "picture");
+            }
+            let sweep = || {
+                let linked = lists.iter().map(|(region, _)| {
+                    let region_config = &setup.config.regions[*region];
+                    let shared = SharedFiles::of(&setup.config, region, region_config).unwrap();
+                    shared.share_tree(|| false, |_| {}).unwrap().linked
+                });
+                linked.sum::<u64>()
+            };
+            let sweeps = (0..10).take_while(|_| sweep() > 0).count();
+            assert!((1..10).contains(&sweeps), "{lists:?}");
+            assert!(setup.is_link("jp/startapp/a.png", "en/startapp/a.png"));
+            assert!(setup.is_link("jp/startapp/a.png", "tw/startapp/a.png"));
+        }
+    }
+
+    #[test]
+    fn a_region_that_cannot_be_read_is_left_out() {
+        let mut setup = Setup::new();
+        setup.write("jp/startapp/a.png", "a");
+        setup.write("tw/startapp/a.png", "a");
+        let file = setup.write("en/not_a_directory", "");
+        let en = setup.config.regions.get_mut("en").unwrap();
+        en.paths.asset_save_dir = Some(file.to_string_lossy().into_owned());
+        let summary = setup.shared().share_tree(|| false, |_| {}).unwrap();
+        assert_eq!((summary.linked, summary.failed), (1, 0));
+
+        let tw = setup.config.regions.get_mut("tw").unwrap();
+        tw.paths.asset_save_dir = Some(file.to_string_lossy().into_owned());
+        assert!(setup.shared().share_tree(|| false, |_| {}).is_err());
+    }
+
     /// Each job changes one region. All of them must choose the same file, or
     /// they would only pass the copies around.
     #[test]
@@ -872,6 +968,8 @@ mod tests {
             (2, stored(&[], Some(&gone))),
             (3, stored(&[&ours], None)),
             (4, stored(&[], None)),
+            // Not this region's to repair.
+            (5, stored(&[], Some(&setup.path("jp/startapp")))),
         ]);
         let summary = Mutex::new(ShareSummary::default());
         let add = |path: &Path, result| locked(&summary).add(path, result);

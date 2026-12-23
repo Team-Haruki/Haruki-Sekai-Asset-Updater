@@ -60,8 +60,9 @@ Notes:
   mode fills the reusable deobfuscated cache for every StartApp/OnDemand bundle
   matched by the region filters. Either way it also runs the region's
   `export.raw_bundles`, as `update` does. `share_files` downloads nothing: it
-  makes one file, by hard links, of what has the same content among the region's
-  exports and those of the regions in its `export.share_with`.
+  hard-links the region's exports to files with the same content, among its own
+  and those of the regions in its `export.share_with`. The files of the other
+  regions stay as they are.
 - Normal `update` jobs also read and populate the configured bundle cache, so a
   subsequent full unity-rs validation does not redownload unchanged bundles.
 
