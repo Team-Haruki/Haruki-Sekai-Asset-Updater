@@ -5,7 +5,7 @@
 //! compile -- fails at this layer rather than at first use.
 
 use std::collections::BTreeMap;
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 
 use crate::core::costume_master::REFERENCE_REGION;
 use crate::core::errors::ConfigError;
@@ -195,6 +195,7 @@ pub(super) fn validate_regions(config: &AppConfig) -> Result<(), ConfigError> {
         }
     }
     validate_file_sharing(&config.regions)?;
+    validate_web_images(&config.regions)?;
     validate_raw_bundle_sharing(&config.regions)
 }
 
@@ -332,6 +333,81 @@ fn validate_file_sharing(regions: &BTreeMap<String, RegionConfig>) -> Result<(),
         }
     }
     Ok(())
+}
+
+/// Copies for web pages have a directory of their own: among the exports, they
+/// would be exports to everyone who reads those.
+fn validate_web_images(regions: &BTreeMap<String, RegionConfig>) -> Result<(), ConfigError> {
+    let export_dirs = regions.iter().filter_map(|(name, region)| {
+        let dir = region.paths.asset_save_dir.as_deref()?;
+        Some((name, "paths.asset_save_dir", dir))
+    });
+    let web_dirs = regions.iter().filter_map(|(name, region)| {
+        let web = region.export.images.web.as_ref()?;
+        Some((name, "export.images.web.dir", web.dir.as_str()))
+    });
+    let dirs: Vec<_> = export_dirs.chain(web_dirs).collect();
+    for (name, region) in regions {
+        let Some(web) = &region.export.images.web else {
+            continue;
+        };
+        let field = |field: &str| format!("regions.{name}.export.images.web.{field}");
+        let invalid = |name: &str, value: &str, expected: &str| {
+            Err(ConfigError::InvalidValue {
+                field: field(name),
+                value: value.to_string(),
+                expected: expected.to_string(),
+            })
+        };
+        if web.dir.trim().is_empty() {
+            return invalid("dir", "", "a directory");
+        }
+        if region.paths.asset_save_dir.is_none() {
+            return invalid("dir", &web.dir, "a region with a paths.asset_save_dir");
+        }
+        let overlapping = dirs.iter().find(|(owner, setting, dir)| {
+            let is_itself = *owner == name && *setting == "export.images.web.dir";
+            !is_itself && directories_overlap(&web.dir, dir)
+        });
+        if let Some((owner, setting, _)) = overlapping {
+            let expected = format!("a directory apart from regions.{owner}.{setting}");
+            return invalid("dir", &web.dir, &expected);
+        }
+        if web.include.is_empty() {
+            return invalid("include", "[]", "at least one pattern");
+        }
+        validate_regex_patterns(&field("include"), &web.include)?;
+        if let Some(quality) = web.quality {
+            validate_quality(&field("quality"), quality)?;
+        }
+    }
+    Ok(())
+}
+
+/// Whether one directory is the other or in it, however the two are written.
+fn directories_overlap(left: &str, right: &str) -> bool {
+    let (left, right) = (resolved(left), resolved(right));
+    left.starts_with(&right) || right.starts_with(&left)
+}
+
+/// The absolute path without `..` and symbolic links. The end of it need not
+/// exist yet.
+fn resolved(path: &str) -> PathBuf {
+    let absolute = std::path::absolute(path).unwrap_or_else(|_| PathBuf::from(path));
+    let mut resolved = PathBuf::new();
+    for part in absolute.components() {
+        match part {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                resolved.pop();
+            }
+            part => {
+                resolved.push(part);
+                resolved = resolved.canonicalize().unwrap_or(resolved);
+            }
+        }
+    }
+    resolved
 }
 
 /// Every region a raw export links from must export raw bundles of the same
@@ -802,6 +878,87 @@ regions:
             let error = config(unusable).validate().unwrap_err().to_string();
             assert!(error.contains("regions.en.export.share_with"), "{error}");
         }
+    }
+
+    #[test]
+    fn copies_for_web_pages_have_a_directory_of_their_own() {
+        let check = |web: &str| {
+            let mut regions = BTreeMap::new();
+            for name in ["en", "jp"] {
+                let mut region = RegionConfig::default();
+                region.paths.asset_save_dir = Some(format!("./Data/{name}-assets"));
+                regions.insert(name.to_string(), region);
+            }
+            let web_of = |yaml: &str| Some(yaml_serde::from_str(yaml).unwrap());
+            let en = regions.get_mut("en").unwrap();
+            en.export.images.web = web_of("{dir: ./Data/web/en, include: [a]}");
+            regions.get_mut("jp").unwrap().export.images.web = web_of(web);
+            validate_web_images(&regions).map_err(|error| error.to_string())
+        };
+        let good = "{dir: Data/web/jp, include: ['^startapp/'], quality: 85}";
+        assert_eq!(check(good), Ok(()));
+        for (web, problem) in [
+            ("{dir: '', include: [a]}", "web.dir"),
+            (
+                "{dir: Data/jp-assets, include: [a]}",
+                "jp.paths.asset_save_dir",
+            ),
+            (
+                "{dir: ./Data/en-assets/web, include: [a]}",
+                "en.paths.asset_save_dir",
+            ),
+            ("{dir: Data, include: [a]}", "en.export.images.web.dir"),
+            ("{dir: Data/web, include: [a]}", "en.export.images.web.dir"),
+            ("{dir: Data/web/jp, include: []}", "web.include"),
+            ("{dir: Data/web/jp, include: ['(']}", "web.include"),
+            (
+                "{dir: Data/web/jp, include: [a], quality: 0}",
+                "web.quality",
+            ),
+        ] {
+            let error = check(web).unwrap_err();
+            assert!(error.contains(problem), "{web}: {error}");
+        }
+
+        let mut region = RegionConfig::default();
+        region.export.images.web = Some(yaml_serde::from_str(good).unwrap());
+        let regions = BTreeMap::from([("jp".to_string(), region)]);
+        let error = validate_web_images(&regions).unwrap_err().to_string();
+        assert!(
+            error.contains("a region with a paths.asset_save_dir"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn a_directory_is_the_same_however_it_is_written() {
+        let here = std::env::current_dir().unwrap();
+        let absolute = here.join("Data/jp-assets");
+        let absolute = absolute.to_str().unwrap();
+        for same in [
+            absolute,
+            "./Data/jp-assets/",
+            "Data/web/../jp-assets/web",
+            "Data",
+        ] {
+            assert!(directories_overlap("Data/jp-assets", same), "{same}");
+            assert!(directories_overlap(same, "Data/jp-assets"), "{same}");
+        }
+        assert!(!directories_overlap("Data/web/jp-assets", absolute));
+        assert!(!directories_overlap("Data/jp-assets-web", absolute));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_directory_is_the_same_through_a_symbolic_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = |path: &str| dir.path().join(path).to_str().unwrap().to_string();
+        std::fs::create_dir_all(at("disk/exports")).unwrap();
+        std::os::unix::fs::symlink(at("disk/exports"), at("link")).unwrap();
+        assert!(directories_overlap(&at("link/jp"), &at("disk/exports/jp")));
+        // `..` leaves the directory the link leads to, not the one it is in.
+        assert!(directories_overlap(&at("link/../web"), &at("disk/web")));
+        assert!(!directories_overlap(&at("link/../web"), &at("web")));
     }
 
     #[test]

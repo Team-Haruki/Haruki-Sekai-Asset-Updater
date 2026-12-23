@@ -208,6 +208,11 @@ pub(super) async fn run_asset_update(
                 .share_exported_files(&config, Some(progress_tx), cancel_flag)
                 .await
         }
+        AssetUpdateMode::WebImages => {
+            executor
+                .update_web_images(&config, Some(progress_tx), cancel_flag)
+                .await
+        }
     }
 }
 
@@ -534,6 +539,7 @@ mod tests {
             AssetUpdateMode::Update,
             AssetUpdateMode::PrefetchRawBundles,
             AssetUpdateMode::ShareFiles,
+            AssetUpdateMode::WebImages,
         ] {
             let prepared = prepare_asset_run(&context.config, &request).unwrap();
             let executor =

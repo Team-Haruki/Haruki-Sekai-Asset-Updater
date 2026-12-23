@@ -1,6 +1,6 @@
 use crate::core::config::{AppConfig, RegionConfig};
 use crate::core::errors::PlanningError;
-use crate::core::models::{AssetUpdateRequest, ExecutionPlan};
+use crate::core::models::{AssetUpdateMode, AssetUpdateRequest, ExecutionPlan};
 use crate::core::regions::{build_url_preview, select_region};
 use crate::core::storage::plan_storage_targets;
 use sekai_asset_pipeline::CODEC_BACKEND;
@@ -58,13 +58,23 @@ pub fn build_execution_plan(
     let url_preview = build_url_preview(region, request);
     let download_record_file = prepared.download_record_file.clone();
 
-    let upload_targets = if region.upload.enabled {
+    // These work on the files that are there, and neither download nor upload.
+    let local_step = match request.mode {
+        AssetUpdateMode::ShareFiles => Some("files shared with other regions become one file"),
+        AssetUpdateMode::WebImages => Some(
+            "missing and outdated copies for web pages are made from the exported PNG files, and those without an image deleted",
+        ),
+        AssetUpdateMode::Update | AssetUpdateMode::PrefetchRawBundles => None,
+    };
+    let uploads = region.upload.enabled && local_step.is_none();
+
+    let upload_targets = if uploads {
         plan_storage_targets(&config.storage, &request.region, &region.upload.providers)?
     } else {
         Vec::new()
     };
 
-    let chart_hash_sync = if config.git_sync.chart_hashes.enabled {
+    let chart_hash_sync = if config.git_sync.chart_hashes.enabled && local_step.is_none() {
         let repository_dir = config
             .git_sync
             .chart_hashes
@@ -84,7 +94,8 @@ pub fn build_execution_plan(
         "dry-run responses stop after planning; live bundle discovery and execution happen only for non-dry-run jobs".to_string(),
     ];
 
-    if region.upload.enabled {
+    pending_steps.extend(local_step.map(str::to_string));
+    if uploads {
         pending_steps.push(
             "cloud upload is configured and implemented, but it is not called until export outputs exist".to_string(),
         );
@@ -115,7 +126,7 @@ mod tests {
         AppConfig, ChartHashConfig, GitSyncConfig, RegionConfig, RegionPathsConfig,
         RegionProviderConfig, RegionUploadConfig, StorageConfig, StorageProviderConfig,
     };
-    use crate::core::models::AssetUpdateRequest;
+    use crate::core::models::{AssetUpdateMode, AssetUpdateRequest};
 
     use crate::core::errors::PlanningError;
 
@@ -202,6 +213,22 @@ mod tests {
         assert_eq!(plan.upload_targets.len(), 1);
         assert!(plan.chart_hash_sync.is_some());
         assert!(!plan.pending_steps.is_empty());
+    }
+
+    #[test]
+    fn a_job_on_local_files_plans_no_upload() {
+        let (config, mut request) = planning_fixture();
+        for (mode, step) in [
+            (AssetUpdateMode::ShareFiles, "shared with other regions"),
+            (AssetUpdateMode::WebImages, "copies for web pages"),
+        ] {
+            request.mode = mode;
+            let plan = build_execution_plan(&config, &request).unwrap();
+            assert!(plan.upload_targets.is_empty());
+            assert!(plan.chart_hash_sync.is_none());
+            assert_eq!(plan.pending_steps.len(), 2, "{:?}", plan.pending_steps);
+            assert!(plan.pending_steps[1].contains(step));
+        }
     }
 
     /// The plan is a preview: execution does not consume it, it re-derives from

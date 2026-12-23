@@ -274,7 +274,7 @@ pub(super) fn write_encoded_image(
 const LIBWEBP_MAX_SIDE: u32 = 16383;
 
 /// `rgba` holds `width * height` pixels.
-fn encode_webp(
+pub(super) fn encode_webp(
     rgba: &[u8],
     width: u32,
     height: u32,
@@ -304,6 +304,8 @@ fn encode_webp(
             // 6 is less than 1% smaller and takes 25 times as long for an image
             // with an alpha channel.
             config.method = 5;
+            // Keeps the edges between saturated colours, such as text.
+            config.use_sharp_yuv = 1;
         }
     }
     let encoded = webp::Encoder::from_rgba(rgba, width, height).encode_advanced(&config);

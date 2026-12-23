@@ -62,7 +62,8 @@ Notes:
   `export.raw_bundles`, as `update` does. `share_files` downloads nothing: it
   hard-links the region's exports to files with the same content, among its own
   and those of the regions in its `export.share_with`. The files of the other
-  regions stay as they are.
+  regions stay as they are. `web_images` downloads nothing either: it makes the
+  missing and outdated copies of `export.images.web` from the exported PNG files.
 - Normal `update` jobs also read and populate the configured bundle cache, so a
   subsequent full unity-rs validation does not redownload unchanged bundles.
 

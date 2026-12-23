@@ -10,6 +10,7 @@ mod schema;
 mod tuning;
 mod validate;
 
+pub(crate) use pipeline::compiled;
 pub use pipeline::pipeline_options;
 pub use schema::*;
 
