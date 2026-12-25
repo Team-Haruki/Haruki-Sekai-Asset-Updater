@@ -245,11 +245,14 @@ impl AssetExecutionContext {
                 public_read_include: &region.upload.public_read.include,
                 public_read_exclude: &region.upload.public_read.exclude,
                 remove_local: region.upload.remove_local_after_upload,
+                skip_unchanged: region.upload.skip_unchanged,
                 concurrency: app_config.effective_concurrency().upload,
                 retry: &app_config.execution.retry,
             };
-            upload_to_all_storages(&app_config.storage, region_name, &dir, &copies, options)
-                .await?;
+            let summary =
+                upload_to_all_storages(&app_config.storage, region_name, &dir, &copies, options)
+                    .await?;
+            Self::send_progress(progress, summary.into());
             if region.upload.remove_local_after_upload {
                 return Ok(());
             }

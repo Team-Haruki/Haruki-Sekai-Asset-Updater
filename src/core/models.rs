@@ -103,6 +103,13 @@ pub struct JobProgressSnapshot {
     pub total_downloads: usize,
     pub completed_downloads: usize,
     pub failed_downloads: usize,
+    /// Files written to the storage, once per provider. Uploads that failed count
+    /// nothing: their bundle is exported again.
+    #[serde(default)]
+    pub uploaded_files: usize,
+    /// Files whose object already had the same content (`upload.skip_unchanged`).
+    #[serde(default)]
+    pub unchanged_files: usize,
     pub recent_events: Vec<JobProgressEvent>,
 }
 
@@ -114,6 +121,8 @@ impl Default for JobProgressSnapshot {
             total_downloads: 0,
             completed_downloads: 0,
             failed_downloads: 0,
+            uploaded_files: 0,
+            unchanged_files: 0,
             recent_events: vec![JobProgressEvent {
                 at: Utc::now(),
                 phase: JobPhase::Accepted,

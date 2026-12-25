@@ -17,7 +17,7 @@ async fn publish(
     root: &Path,
     files: &[PathBuf],
     remove_local: bool,
-) -> Result<(), StorageError> {
+) -> Result<UploadSummary, StorageError> {
     upload_to_all_storages(
         config,
         "jp",
@@ -28,6 +28,7 @@ async fn publish(
             public_read_include: &[],
             public_read_exclude: &[],
             remove_local,
+            skip_unchanged: false,
             concurrency: 4,
             retry: &RetryConfig {
                 attempts: 1,

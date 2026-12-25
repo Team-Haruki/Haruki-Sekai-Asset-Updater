@@ -13,6 +13,11 @@ use crate::core::errors::StorageError;
 use crate::core::models::StorageTargetPlan;
 use sekai_asset_pipeline::retry_async;
 
+mod unchanged;
+
+/// The parts of a larger upload. The `ETag` of the object depends on it.
+const UPLOAD_STREAM_CHUNK_SIZE: usize = 8 * 1024 * 1024;
+
 #[derive(Debug, Clone)]
 struct ResolvedStorageProvider {
     provider: String,
@@ -39,8 +44,18 @@ pub struct StorageUploadOptions<'a> {
     pub public_read_include: &'a [String],
     pub public_read_exclude: &'a [String],
     pub remove_local: bool,
+    /// Leave an object alone that already has the content of the file. Its access
+    /// rights are not compared.
+    pub skip_unchanged: bool,
     pub concurrency: usize,
     pub retry: &'a RetryConfig,
+}
+
+/// Files of one call, counted once per storage provider.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct UploadSummary {
+    pub uploaded: usize,
+    pub unchanged: usize,
 }
 
 #[derive(Debug)]
@@ -141,9 +156,10 @@ pub async fn upload_to_all_storages(
     extracted_save_path: &Path,
     files: &[PathBuf],
     options: StorageUploadOptions<'_>,
-) -> Result<(), StorageError> {
+) -> Result<UploadSummary, StorageError> {
+    let mut summary = UploadSummary::default();
     if files.is_empty() || (storage.providers.is_empty() && options.selected_providers.is_empty()) {
-        return Ok(());
+        return Ok(summary);
     }
 
     let targets = build_storage_operator_targets(storage, region_name, options.selected_providers)?;
@@ -167,8 +183,8 @@ pub async fn upload_to_all_storages(
             extracted_save_path,
             batch,
             &public_read_matcher,
-            options.concurrency,
-            options.retry,
+            &options,
+            &mut summary,
         )
         .await?;
     }
@@ -214,8 +230,8 @@ pub async fn upload_to_all_storages(
         extracted_save_path,
         &descriptors,
         &public_read_matcher,
-        options.concurrency,
-        options.retry,
+        &options,
+        &mut summary,
     )
     .await?;
     for descriptor in &descriptors {
@@ -238,7 +254,7 @@ pub async fn upload_to_all_storages(
                 })?;
         }
     }
-    Ok(())
+    Ok(summary)
 }
 
 fn block_sidecar(path: &Path, filename: &str) -> bool {
@@ -287,17 +303,18 @@ async fn upload_file_batch(
     extracted_save_path: &Path,
     files: &[PathBuf],
     public_read_matcher: &PublicReadMatcher,
-    concurrency: usize,
-    retry: &RetryConfig,
+    options: &StorageUploadOptions<'_>,
+    summary: &mut UploadSummary,
 ) -> Result<(), StorageError> {
     if files.is_empty() {
         return Ok(());
     }
-    let concurrency = concurrency.max(1);
+    let concurrency = options.concurrency.max(1);
+    let skip_unchanged = options.skip_unchanged;
     let semaphore = global_upload_semaphore(concurrency);
     let mut tasks = JoinSet::new();
     let extracted_save_path = Arc::new(extracted_save_path.to_path_buf());
-    let retry = Arc::new(retry.clone());
+    let retry = Arc::new(options.retry.clone());
     let mut target_index = 0usize;
     let mut file_index = 0usize;
     let mut next_upload = || -> Result<_, StorageError> {
@@ -330,6 +347,7 @@ async fn upload_file_batch(
                     extracted_save_path.as_ref(),
                     &file,
                     public_read,
+                    skip_unchanged,
                     retry.as_ref(),
                 )
                 .await
@@ -345,7 +363,11 @@ async fn upload_file_batch(
     }
 
     while let Some(result) = tasks.join_next().await {
-        result??;
+        if result?? {
+            summary.uploaded += 1;
+        } else {
+            summary.unchanged += 1;
+        }
         if let Some(upload) = next_upload()? {
             spawn_upload(&mut tasks, upload);
         }
@@ -418,13 +440,15 @@ pub fn construct_storage_key(
     }
 }
 
+/// Returns whether the file was written: `false` for an object that had its content.
 async fn upload_single_file(
     target: &StorageOperatorTarget,
     extracted_save_path: &Path,
     file_path: &Path,
     public_read: bool,
+    skip_unchanged: bool,
     retry: &RetryConfig,
-) -> Result<(), StorageError> {
+) -> Result<bool, StorageError> {
     let remote_path = construct_remote_path(extracted_save_path, file_path)?;
     let content_type = mime_guess::from_path(file_path)
         .first_or_octet_stream()
@@ -436,9 +460,23 @@ async fn upload_single_file(
             source,
         })?;
 
+    if skip_unchanged
+        && unchanged::is_unchanged(
+            target.operator_for_file(public_read),
+            &remote_path,
+            file_path,
+            metadata.len(),
+            &content_type,
+            UPLOAD_STREAM_CHUNK_SIZE,
+        )
+        .await
+    {
+        return Ok(false);
+    }
+
     const WHOLE_FILE_UPLOAD_THRESHOLD_BYTES: u64 = 1024 * 1024;
     if metadata.len() > WHOLE_FILE_UPLOAD_THRESHOLD_BYTES {
-        return retry_async(
+        retry_async(
             retry,
             "streaming storage upload",
             |_| {
@@ -453,7 +491,8 @@ async fn upload_single_file(
             },
             is_retryable_storage_error,
         )
-        .await;
+        .await?;
+        return Ok(true);
     }
 
     // Small-file fast path: hold the body as an OpenDAL `Buffer` so retry clones are cheap pointer
@@ -493,7 +532,7 @@ async fn upload_single_file(
     )
     .await?;
 
-    Ok(())
+    Ok(true)
 }
 
 async fn upload_streaming_file_once(
@@ -504,8 +543,6 @@ async fn upload_streaming_file_once(
     public_read: bool,
     file_len: u64,
 ) -> Result<(), StorageError> {
-    const UPLOAD_STREAM_CHUNK_SIZE: usize = 8 * 1024 * 1024;
-
     let mut input = tokio::fs::File::open(file_path)
         .await
         .map_err(|source| StorageError::Io {
@@ -1160,6 +1197,7 @@ mod tests {
                 public_read_include: &[],
                 public_read_exclude: &[],
                 remove_local: false,
+                skip_unchanged: false,
                 concurrency: 1,
                 retry: &RetryConfig {
                     attempts: 1,
@@ -1206,6 +1244,7 @@ mod tests {
                 public_read_include: &[],
                 public_read_exclude: &[],
                 remove_local: false,
+                skip_unchanged: false,
                 concurrency: 2,
                 retry: &RetryConfig {
                     attempts: 1,
@@ -1259,6 +1298,7 @@ mod tests {
                 public_read_include: &[],
                 public_read_exclude: &[],
                 remove_local: false,
+                skip_unchanged: false,
                 concurrency: 1,
                 retry: &RetryConfig {
                     attempts: 1,
@@ -1296,6 +1336,7 @@ mod tests {
                 public_read_include: &[],
                 public_read_exclude: &[],
                 remove_local: false,
+                skip_unchanged: false,
                 concurrency: 1,
                 retry: &RetryConfig {
                     attempts: 1,
@@ -1402,6 +1443,7 @@ mod tests {
                 public_read_include: &[],
                 public_read_exclude: &[],
                 remove_local: false,
+                skip_unchanged: false,
                 concurrency: 0,
                 retry: &retry,
             },
@@ -1418,6 +1460,7 @@ mod tests {
                 public_read_include: &[],
                 public_read_exclude: &[],
                 remove_local: true,
+                skip_unchanged: false,
                 concurrency: 0,
                 retry: &retry,
             },
@@ -1459,7 +1502,7 @@ mod tests {
             initial_backoff_ms: 1,
             max_backoff_ms: 1,
         };
-        let error = upload_single_file(&target, source_root.path(), &file, false, &retry)
+        let error = upload_single_file(&target, source_root.path(), &file, false, false, &retry)
             .await
             .expect_err("nothing listens on 127.0.0.1:1");
         let message = format!("{error:?}");
@@ -1488,7 +1531,7 @@ mod tests {
         };
         let missing = source_root.path().join("missing.txt");
         assert!(matches!(
-            upload_single_file(&target, source_root.path(), &missing, false, &retry).await,
+            upload_single_file(&target, source_root.path(), &missing, false, false, &retry).await,
             Err(StorageError::Io { .. })
         ));
 
@@ -1505,6 +1548,7 @@ mod tests {
                     public_read_include: &[],
                     public_read_exclude: &[],
                     remove_local: true,
+                    skip_unchanged: false,
                     concurrency: 1,
                     retry: &retry,
                 },
@@ -1592,6 +1636,7 @@ mod tests {
                 public_read_include: &[],
                 public_read_exclude: &[],
                 remove_local: false,
+                skip_unchanged: false,
                 concurrency: 1,
                 retry: &RetryConfig {
                     attempts: 2,

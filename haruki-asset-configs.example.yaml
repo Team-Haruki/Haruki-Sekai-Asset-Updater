@@ -250,6 +250,7 @@ regions:
         include: []
         exclude: []
       remove_local_after_upload: false
+      skip_unchanged: false # keep objects that already have the content of the file; needs read permission
 
   cn:
     enabled: false
@@ -306,3 +307,4 @@ regions:
         include: []
         exclude: []
       remove_local_after_upload: false
+      skip_unchanged: false
