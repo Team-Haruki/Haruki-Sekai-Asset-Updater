@@ -255,6 +255,7 @@ pub(super) fn push_progress_event(job: &mut JobSnapshot, phase: JobPhase, messag
 mod tests {
     use super::*;
     use sekai_asset_pipeline::NativeObjectReadPlanStats;
+    use tracing::instrument::WithSubscriber;
 
     use super::super::test_support::queued_job;
 
@@ -345,6 +346,38 @@ mod tests {
         assert!(job.progress.recent_events.iter().any(|event| {
             event.message == "unity-rs export phases for `a`: export=1ms, read=2ms"
         }));
+    }
+
+    /// A field called `message` would replace the text of the line.
+    #[tokio::test]
+    async fn phase_log_keeps_its_message_beside_the_detail() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("job.log");
+        let subscriber = tracing_subscriber::fmt()
+            .json()
+            .with_max_level(tracing::Level::DEBUG)
+            .with_writer(Arc::new(std::fs::File::create(&path).unwrap()))
+            .finish();
+        let job = queued_job("jp");
+        let id = job.id;
+        let jobs = Arc::new(RwLock::new(HashMap::from([(id, job)])));
+        let (sender, receiver) = mpsc::unbounded_channel();
+        sender
+            .send(ExecutionProgressUpdate::Phase {
+                phase: JobPhase::PlanningDownloads,
+                message: "planning".to_string(),
+            })
+            .unwrap();
+        drop(sender);
+        progress_consumer(jobs.clone(), id, receiver)
+            .with_subscriber(subscriber)
+            .await;
+
+        let line = std::fs::read_to_string(&path).unwrap();
+        assert!(line.contains(r#""message":"job phase advanced""#), "{line}");
+        assert!(line.contains(r#""detail":"planning""#), "{line}");
+        assert_eq!(line.matches(r#""message""#).count(), 1, "{line}");
+        assert_eq!(jobs.read().await[&id].progress.current_step, "planning");
     }
 
     #[tokio::test]
