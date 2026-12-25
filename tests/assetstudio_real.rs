@@ -78,6 +78,7 @@ fn run_real_assetstudio_export(bundle_path: String) {
             public_read: haruki_sekai_asset_updater::core::config::UploadPublicReadConfig::default(
             ),
             remove_local_after_upload: false,
+            skip_unchanged: false,
         },
         ..RegionConfig::default()
     };

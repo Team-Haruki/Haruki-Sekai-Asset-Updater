@@ -1164,6 +1164,8 @@ pub struct RegionUploadConfig {
     pub providers: Vec<String>,
     pub public_read: UploadPublicReadConfig,
     pub remove_local_after_upload: bool,
+    /// Keep an object whose size, content type and content are those of the file.
+    pub skip_unchanged: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]

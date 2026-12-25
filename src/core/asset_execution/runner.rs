@@ -830,7 +830,7 @@ impl AssetExecutionContext {
         // reported as an upload failure rather than as a broken export.
         if !publishable_files.is_empty() {
             let upload_started = Instant::now();
-            upload_to_all_storages(
+            let summary = upload_to_all_storages(
                 &app_config.storage,
                 region_name,
                 &job.payload_export.export_root,
@@ -840,11 +840,13 @@ impl AssetExecutionContext {
                     public_read_include: &region.upload.public_read.include,
                     public_read_exclude: &region.upload.public_read.exclude,
                     remove_local: region.upload.remove_local_after_upload,
+                    skip_unchanged: region.upload.skip_unchanged,
                     concurrency: app_config.effective_concurrency().upload,
                     retry: &app_config.execution.retry,
                 },
             )
             .await?;
+            Self::send_progress(progress, summary.into());
             phase_ms.insert(
                 "post_process.upload".to_string(),
                 upload_started

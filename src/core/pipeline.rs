@@ -162,6 +162,7 @@ mod tests {
                     providers: Vec::new(),
                     public_read: crate::core::config::UploadPublicReadConfig::default(),
                     remove_local_after_upload: false,
+                    skip_unchanged: false,
                 },
                 ..RegionConfig::default()
             },

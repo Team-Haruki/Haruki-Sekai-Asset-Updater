@@ -623,6 +623,21 @@ app_version_sync:
   state_file: "./Data/runtime-versions.json"
 ```
 
+## Skipping unchanged uploads
+
+A changed bundle is exported as a whole, so most of its files are the same as
+before. With `regions.<region>.upload.skip_unchanged: true` the updater asks the
+storage for each object first (`HEAD`) and uploads only files whose size,
+content type or content differ. The content is compared through the `ETag` of S3:
+the MD5 of the object, or for an upload in parts of 8 MiB the MD5 of their MD5s.
+
+- When an object cannot be compared, the file is uploaded: no read permission, no
+  `ETag`, encryption with other `ETag`s, parts of another size, an `fs` provider.
+- Access rights are not compared. After a change of `public_read`, turn the option
+  off for the next export of the files.
+- `GET /v2/jobs/{id}` counts `progress.uploaded_files` and
+  `progress.unchanged_files`, once per provider.
+
 ## Cloud asset inventory publication
 
 Set `regions.<region>.upload.publish_asset_index: true` to publish a complete

@@ -6,6 +6,7 @@ use tokio::sync::mpsc::UnboundedSender;
 
 use super::model::AssetExecutionContext;
 use crate::core::models::JobPhase;
+use crate::core::storage::UploadSummary;
 use sekai_asset_pipeline::NativeObjectReadPlanStats;
 
 #[derive(Debug, Clone)]
@@ -45,6 +46,11 @@ pub enum ExecutionProgressUpdate {
         bundle: Option<String>,
         phase_ms: HashMap<String, u64>,
     },
+    /// Files of a bundle that reached the storage, once per provider.
+    FilesUploaded {
+        uploaded: usize,
+        unchanged: usize,
+    },
     BundleCompleted {
         bundle: String,
     },
@@ -58,6 +64,15 @@ pub enum ExecutionProgressUpdate {
     ChartHashSyncFinished {
         performed: bool,
     },
+}
+
+impl From<UploadSummary> for ExecutionProgressUpdate {
+    fn from(summary: UploadSummary) -> Self {
+        Self::FilesUploaded {
+            uploaded: summary.uploaded,
+            unchanged: summary.unchanged,
+        }
+    }
 }
 
 impl AssetExecutionContext {

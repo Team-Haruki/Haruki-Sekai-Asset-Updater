@@ -985,7 +985,7 @@ dependencies = [
 
 [[package]]
 name = "haruki-sekai-asset-updater"
-version = "7.17.0"
+version = "7.18.0"
 dependencies = [
  "aes",
  "axum",
@@ -995,6 +995,7 @@ dependencies = [
  "flate2",
  "futures-util",
  "hex",
+ "md-5",
  "mime_guess",
  "opendal",
  "regex",

@@ -1,6 +1,6 @@
 [package]
 name = "haruki-sekai-asset-updater"
-version = "7.17.0"
+version = "7.18.0"
 edition = "2021"
 description = "Rust service for Haruki Sekai Asset Updater"
 license = "MIT"
@@ -21,6 +21,7 @@ cbc = { version = "0.2", features = ["alloc"] }
 chrono = { version = "0.4", features = ["clock", "serde"] }
 flate2 = "1.1"
 hex = "0.4"
+md-5 = "0.11"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 mime_guess = "2.0"
 opendal = { version = "0.59.1", default-features = false, features = [

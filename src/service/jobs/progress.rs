@@ -121,6 +121,13 @@ pub(super) async fn progress_consumer(
                         format!("unity-rs skipped {count} object read(s) for `{bundle}`"),
                     );
                 }
+                ExecutionProgressUpdate::FilesUploaded {
+                    uploaded,
+                    unchanged,
+                } => {
+                    job.progress.uploaded_files += uploaded;
+                    job.progress.unchanged_files += unchanged;
+                }
                 ExecutionProgressUpdate::BundleUnityRsObjectReadPlan { bundle, plan } => {
                     tracing::debug!(
                         job_id = %id,
@@ -301,6 +308,14 @@ mod tests {
                 bundle: Some("a".to_string()),
                 phase_ms: HashMap::from([("wait".to_string(), 1)]),
             },
+            ExecutionProgressUpdate::FilesUploaded {
+                uploaded: 3,
+                unchanged: 1,
+            },
+            ExecutionProgressUpdate::FilesUploaded {
+                uploaded: 0,
+                unchanged: 4,
+            },
             ExecutionProgressUpdate::BundleCompleted {
                 bundle: "a".to_string(),
             },
@@ -323,6 +338,8 @@ mod tests {
         assert_eq!(job.progress.total_downloads, 2);
         assert_eq!(job.progress.completed_downloads, 1);
         assert_eq!(job.progress.failed_downloads, 1);
+        assert_eq!(job.progress.uploaded_files, 3);
+        assert_eq!(job.progress.unchanged_files, 5);
         assert_eq!(job.progress.phase, JobPhase::SyncingChartHashes);
         assert_eq!(job.progress.current_step, "chart hash sync completed");
         assert!(job.progress.recent_events.iter().any(|event| {
