@@ -106,13 +106,18 @@ pub async fn post_process_exported_files(
     );
 
     let phase_started = Instant::now();
-    let surrogate_png_files = convert_native_surrogate_images_to_png(
-        export_path,
-        scoped_files,
-        concurrency.images,
-        cpu_budget,
-        scoped_post_process,
-    )?;
+    let image_concurrency = concurrency.images;
+    let (path, files) = (export_path.to_path_buf(), scoped_files.to_vec());
+    let surrogate_png_files = run_blocking("surrogate images", move || {
+        convert_native_surrogate_images_to_png(
+            &path,
+            &files,
+            image_concurrency,
+            cpu_budget,
+            scoped_post_process,
+        )
+    })
+    .await?;
     summary.generated_files.extend(surrogate_png_files.clone());
     record_phase_ms(
         &mut summary.post_process_phase_ms,
@@ -177,19 +182,22 @@ pub async fn post_process_exported_files(
     let phase_started = Instant::now();
     let mut scoped_png_files = scoped_files.to_vec();
     scoped_png_files.extend(surrogate_png_files);
-    summary.generated_files.extend(
+    let (root, path) = (export_root.to_path_buf(), export_path.to_path_buf());
+    let (region, image_backend) = (region.clone(), app_config.backends.image);
+    let converted = run_blocking("image conversion", move || {
         handle_png_conversion(
-            export_root,
-            export_path,
+            &root,
+            &path,
             &scoped_png_files,
-            region,
-            &app_config.backends.image,
-            concurrency.images,
+            &region,
+            &image_backend,
+            image_concurrency,
             cpu_budget,
             scoped_post_process,
         )
-        .await?,
-    );
+    })
+    .await?;
+    summary.generated_files.extend(converted);
     record_phase_ms(
         &mut summary.post_process_phase_ms,
         "post_process.png_conversion",
@@ -197,6 +205,20 @@ pub async fn post_process_exported_files(
     );
 
     Ok(summary)
+}
+
+/// Runs a step that reads, encodes and waits for its own threads. On a thread of the
+/// runtime it would hold up everything else there, like the HTTP server.
+pub(super) async fn run_blocking<T: Send + 'static>(
+    step: &str,
+    work: impl FnOnce() -> Result<T, ExportPipelineError> + Send + 'static,
+) -> Result<T, ExportPipelineError> {
+    tokio::task::spawn_blocking(work)
+        .await
+        .map_err(|source| ExportPipelineError::WorkerPanic {
+            worker: step.to_string(),
+            message: source.to_string(),
+        })?
 }
 
 pub fn scoped_upload_files(scoped_files: &[PathBuf], generated_files: &[PathBuf]) -> Vec<PathBuf> {

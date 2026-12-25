@@ -24,7 +24,8 @@ use super::types::{
 };
 
 #[allow(clippy::too_many_arguments)]
-pub(super) async fn handle_png_conversion(
+/// Blocks until every image is written.
+pub(super) fn handle_png_conversion(
     export_root: &Path,
     export_path: &Path,
     scoped_files: &[PathBuf],
@@ -74,6 +75,7 @@ pub(super) async fn handle_png_conversion(
     })
 }
 
+/// Blocks until every image is written.
 pub(super) fn convert_native_surrogate_images_to_png(
     export_path: &Path,
     scoped_files: &[PathBuf],

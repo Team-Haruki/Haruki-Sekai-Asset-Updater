@@ -7,8 +7,8 @@ use std::sync::Arc;
 use tempfile::tempdir;
 
 use crate::{
-    AudioFormat as AudioOutputFormat, MediaBackend, RetryOptions as RetryConfig,
-    VideoFormat as VideoOutputFormat,
+    AudioFormat as AudioOutputFormat, ExportPipelineError, MediaBackend,
+    RetryOptions as RetryConfig, VideoFormat as VideoOutputFormat,
 };
 
 use super::super::media_postprocess::acb::{
@@ -26,7 +26,7 @@ use super::super::media_postprocess::usm::{
     write_usm_streams, UsmPostProcessOutput,
 };
 use super::super::media_postprocess::{
-    handle_usm_files, post_process_exported_files, scoped_upload_files,
+    handle_usm_files, post_process_exported_files, run_blocking, scoped_upload_files,
 };
 use super::super::tasks::UsmProcessingInput;
 use super::super::types::NativeInMemoryMediaSource;
@@ -890,4 +890,26 @@ fn ordered_track_claims_follow_input_order_and_release_waiters_on_failure() {
     });
     drop(failed);
     assert!(!waiter.join().unwrap());
+}
+
+#[tokio::test]
+async fn blocking_steps_leave_the_runtime_thread_and_name_a_panic() {
+    let step = run_blocking("step", || Ok(std::thread::current().id()));
+    assert_ne!(step.await.unwrap(), std::thread::current().id());
+
+    let failed = run_blocking("step", || {
+        Err::<(), _>(ExportPipelineError::WorkerPanic {
+            worker: "inner".to_string(),
+            message: "broken".to_string(),
+        })
+    });
+    let panicked = run_blocking("step", || -> Result<(), ExportPipelineError> {
+        panic!("broken")
+    });
+    for (result, name) in [(failed.await, "inner"), (panicked.await, "step")] {
+        assert!(matches!(
+            result,
+            Err(ExportPipelineError::WorkerPanic { worker, .. }) if worker == name
+        ));
+    }
 }
