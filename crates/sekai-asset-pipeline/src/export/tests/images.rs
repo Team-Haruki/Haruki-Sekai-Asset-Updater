@@ -28,19 +28,17 @@ fn png_files_are_converted_to_webp() {
     let mut region = processing_pipeline_options().region;
     region.export.images.formats = vec![ImageOutputFormat::Webp];
 
-    let runtime = tokio::runtime::Runtime::new().unwrap();
-    let generated = runtime
-        .block_on(handle_png_conversion(
-            dir.path(),
-            dir.path(),
-            &[],
-            &region,
-            &ImageBackendConfig::default(),
-            2,
-            2,
-            false,
-        ))
-        .unwrap();
+    let generated = handle_png_conversion(
+        dir.path(),
+        dir.path(),
+        &[],
+        &region,
+        &ImageBackendConfig::default(),
+        2,
+        2,
+        false,
+    )
+    .unwrap();
 
     let webp = dir.path().join("sample.webp");
     assert_eq!(generated, vec![webp.clone()]);
@@ -169,19 +167,17 @@ fn rules_apply_to_png_files_that_other_steps_left() {
         "thumbnail/b.webp",
         "card/a.png",
     ];
-    let mut generated = tokio::runtime::Runtime::new()
-        .unwrap()
-        .block_on(handle_png_conversion(
-            dir.path(),
-            &path("card"),
-            &exported.map(path),
-            &region,
-            &ImageBackendConfig::default(),
-            2,
-            2,
-            true,
-        ))
-        .unwrap();
+    let mut generated = handle_png_conversion(
+        dir.path(),
+        &path("card"),
+        &exported.map(path),
+        &region,
+        &ImageBackendConfig::default(),
+        2,
+        2,
+        true,
+    )
+    .unwrap();
     generated.sort();
 
     assert_eq!(generated, [path("card/a.webp"), path("thumbnail/a.webp")]);
@@ -411,19 +407,17 @@ fn image_conversion_reports_invalid_inputs_and_handles_empty_work() {
         .unwrap();
     let mut region = processing_pipeline_options().region;
     region.export.images.formats = vec![ImageOutputFormat::Png, ImageOutputFormat::Jpg];
-    let generated = tokio::runtime::Runtime::new()
-        .unwrap()
-        .block_on(handle_png_conversion(
-            dir.path(),
-            dir.path(),
-            &[],
-            &region,
-            &ImageBackendConfig::default(),
-            1,
-            1,
-            false,
-        ))
-        .unwrap();
+    let generated = handle_png_conversion(
+        dir.path(),
+        dir.path(),
+        &[],
+        &region,
+        &ImageBackendConfig::default(),
+        1,
+        1,
+        false,
+    )
+    .unwrap();
     assert!(png.exists());
     assert_eq!(generated, vec![dir.path().join("keep.jpg")]);
 }

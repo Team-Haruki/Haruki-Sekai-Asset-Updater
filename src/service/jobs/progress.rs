@@ -25,7 +25,7 @@ pub(super) async fn progress_consumer(
                     tracing::debug!(
                         job_id = %id,
                         phase = ?phase,
-                        message = %message,
+                        detail = %message,
                         "job phase advanced"
                     );
                     push_progress_event(job, phase, message);
