@@ -50,15 +50,21 @@ pub(super) async fn is_unchanged(
     matches!(local.await, Ok(Ok(local)) if local == stored)
 }
 
+/// The hash behind an `ETag`. S3 prescribes MD5; it only tells a file from its previous
+/// version here and protects nothing.
+fn etag_hash() -> Md5 {
+    Md5::new() // NOSONAR
+}
+
 /// The `ETag` that S3 gives to this content: its MD5, or with parts the MD5 of their
 /// MD5s and their number.
 fn content_etag(mut content: impl Read, part_size: Option<usize>) -> std::io::Result<String> {
     let mut buffer = vec![0u8; 256 * 1024];
-    let mut parts = Md5::new();
+    let mut parts = etag_hash();
     let mut count = 0usize;
     loop {
         let mut left = part_size.unwrap_or(usize::MAX);
-        let mut part = Md5::new();
+        let mut part = etag_hash();
         let mut part_len = 0usize;
         while left > 0 {
             let want = left.min(buffer.len());

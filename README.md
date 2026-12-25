@@ -636,7 +636,8 @@ the MD5 of the object, or for an upload in parts of 8 MiB the MD5 of their MD5s.
 - Access rights are not compared. After a change of `public_read`, turn the option
   off for the next export of the files.
 - `GET /v2/jobs/{id}` counts `progress.uploaded_files` and
-  `progress.unchanged_files`, once per provider.
+  `progress.unchanged_files`, once per provider. A failed upload counts nothing,
+  its bundle is exported again.
 
 ## Cloud asset inventory publication
 

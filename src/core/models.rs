@@ -103,7 +103,8 @@ pub struct JobProgressSnapshot {
     pub total_downloads: usize,
     pub completed_downloads: usize,
     pub failed_downloads: usize,
-    /// Files written to the storage, once per provider.
+    /// Files written to the storage, once per provider. Uploads that failed count
+    /// nothing: their bundle is exported again.
     #[serde(default)]
     pub uploaded_files: usize,
     /// Files whose object already had the same content (`upload.skip_unchanged`).

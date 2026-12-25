@@ -8,17 +8,19 @@ use axum::extract::{Query, State};
 use axum::http::{HeaderMap, Method, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::Router;
-use md5::{Digest, Md5};
+use md5::Digest;
 use tempfile::{tempdir, TempDir};
 
 use super::super::{
     upload_to_all_storages, StorageUploadOptions, UploadSummary, UPLOAD_STREAM_CHUNK_SIZE,
 };
-use super::{content_etag, is_unchanged};
+use super::{content_etag, etag_hash, is_unchanged};
 use crate::core::config::{RetryConfig, StorageConfig, StorageProviderConfig};
 
 fn md5(content: &[u8]) -> Vec<u8> {
-    Md5::digest(content).to_vec()
+    let mut hash = etag_hash();
+    hash.update(content);
+    hash.finalize().to_vec()
 }
 
 #[derive(Clone, Default)]
