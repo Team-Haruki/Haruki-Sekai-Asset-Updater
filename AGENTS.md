@@ -5,7 +5,8 @@
 ## 1. 项目现状
 
 - 本仓库已经整理为 Rust 主项目。
-- 旧 Go 主程序已经移除，不要再按 Go 服务结构新增主程序代码。
+- 旧 Go 主程序已经移除，不要再按 Go 服务结构新增主程序代码，也不要恢复它的目录：
+  `main.go`、`api/`、`config/`、`updater/`、`utils/`、`service-v2/`。
 - 资产解包只保留直接链接 `unity-rs-core` 的纯 Rust 路径。
 - 当前仓库为 Cargo workspace：
   - `Cargo.toml`
@@ -23,6 +24,7 @@
   - `POST /v2/jobs/{id}/cancel`
   - `GET /v2/regions`
   - `PUT /v2/regions/{region}/app-version` / `DELETE /v2/regions/{region}/app-version`
+- 没有明确指示时，不要恢复旧的 `/update_asset` 风格接口。
 - 请求流程：`POST /v2/assets/update` 由 handler 创建任务，`JobManager` 派发 tokio task，
   经 `build_execution_plan` 得到 `ExecutionPlan`，再由 `AssetExecutionContext` 执行
   下载/解密/导出/上传，任务状态通过 `GET /v2/jobs/{id}` 查询。
@@ -56,9 +58,9 @@
 
 ## 3. 配置文件约定
 
-- 本地实际运行配置：
+- 本地实际运行配置，被 `.gitignore` 忽略，不得提交：
   - `haruki-asset-configs.yaml`
-- 示例配置：
+- 示例配置，仓库里只提交这一份：
   - `haruki-asset-configs.example.yaml`
 - 不要重新引入多份 `smoke`、`fullchain`、`export` 专用配置到仓库根目录，除非有明确长期维护价值。
 - 配置中的敏感字段优先使用 `${env:VAR_NAME}` 引用，而不是直接写死。
@@ -84,6 +86,8 @@
 
 - JSON 处理统一使用 `sonic-rs`，不要新增 `serde_json` 依赖。
 - YAML 处理统一使用 `yaml_serde`，不要新增 `serde_yaml` 依赖。
+- 序列化模型用 `serde`，HTTP 用 `axum`，异步运行时用 `tokio`。
+- Git 同步使用 Git CLI，不要重新引入 `git2`。
 - codec 后端统一依赖 crates.io 上的 `cridecoder`。
 - 图片转换优先保持纯 Rust 路径，不要重新引入外部 WebP 工具链。
 - 资产引擎为 crates.io 发布的 `unity-rs-core` crate，由 `Cargo.lock` 锁定版本并直接编译进二进制；
@@ -107,6 +111,10 @@
 - 不要重新引入 `src/**/mod.rs` 风格，除非有强制性技术原因。
 - 变更尽量保持现有命名风格与错误处理模式。
 - 没有明确收益时，不要为了“抽象”而过度重构。
+- 优先写最小必要改动，先找已有 helper。
+- 热路径不要重复编译 regex、重复构建大对象或重复做阻塞 IO。
+- async 请求路径里尽量避免同步阻塞的文件系统操作。
+- 新测试用稳定的轮询或等待逻辑，不要依赖固定的 sleep。
 
 ## 6. 测试与验收要求
 
@@ -160,7 +168,7 @@ Pull Request 的变更代码覆盖率同样不得低于 90%。CI 的 `Diff cover
 
 - 不要重新引入 Go 主程序、Go 服务结构或 Go 运行配置。
 - 不要新增其他资产引擎运行时或跨语言资产解包绑定。
-- 不要把一次性调试输出、手工 smoke 配置、临时导出目录提交进仓库。
+- 不要把一次性调试输出、手工 smoke 配置、临时导出目录、真实样本提交进仓库。
 - 不要在仓库里写入真实密钥、真实 token、真实云存储凭据。
 - 如果修改 CI，请确保：
   - `cargo clippy --workspace --all-targets --all-features -- -D warnings`
@@ -168,6 +176,9 @@ Pull Request 的变更代码覆盖率同样不得低于 90%。CI 的 `Diff cover
   仍然能跑通。
 - 版本号只写在 `Cargo.toml`（以及 `Cargo.lock` 中本包自己的条目）：先提 bump PR，合并后再打同名
   `v<version>` tag，release-gate 会拒绝不一致的 tag。CI 不改写 `Cargo.toml`、不重新生成 `Cargo.lock`。
+- 第 6 节的检查没有全部通过时，写明哪一项没有过，不要当作已经通过。
+- 改了配置文件名、环境变量名、CLI 用法、Docker / Compose 运行方式或测试样本路径时，同时更新
+  `README.md`、`.env.example`、本文件和两个 crate 的 `README.md` 中写到它的地方。
 - Release artifact 与 Docker 镜像只需包含主服务二进制；`unity-rs-core` 已直接编译进主服务。
 
 ## 8. 推荐工作流
