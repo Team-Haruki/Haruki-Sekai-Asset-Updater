@@ -1,5 +1,5 @@
 # ── Build stages (cargo-chef: dependencies are cooked in their own cached layer) ──
-FROM lukemathwalker/cargo-chef:0.1.78-rust-trixie AS chef
+FROM lukemathwalker/cargo-chef:0.1.79-rust-trixie AS chef
 
 ENV DEBIAN_FRONTEND=noninteractive
 WORKDIR /app
